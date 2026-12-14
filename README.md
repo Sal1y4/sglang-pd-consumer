@@ -2,7 +2,7 @@
 
 在 SGLang 1.0.0 上做 prefill/decode（PD）分离的二次开发和系统评测，目标是普通的消费级多卡机器：卡间没有 NVLink、没有 P2P、没有 RDMA 网卡。
 
-*English summary: PD disaggregation for SGLang 1.0.0 on consumer multi-GPU boxes. The KV transfer path is the bottleneck there, so this repo adds a host-staged KV transfer engine (pinned shared-memory double buffering). On 4× RTX 3090, 1P1D goodput under SLO is 3.6× that of the default Mooncake TCP path, and 2P2D beats four colocated replicas by 21% at high load with decode ITL p99 down from 102 ms to 28 ms.*
+*English summary: PD disaggregation for SGLang 1.0.0 on consumer multi-GPU boxes. The KV transfer path is the bottleneck there, so this repo adds a host-staged KV transfer engine (pinned shared-memory double buffering). On 4× RTX 3090, 1P1D goodput under SLO is 3.6× that of the default Mooncake TCP path. Against four colocated replicas with mixed chunked prefill, 2P2D reaches about 3× the goodput under a strict TPOT ≤ 20 ms SLO and ties at 30 ms (2 runs per point), with decode ITL p99 down from 102 ms to 28 ms.*
 
 ## 思路：发现瓶颈 → 改进 → 用数字验证
 
