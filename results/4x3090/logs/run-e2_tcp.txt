@@ -1,0 +1,8 @@
+=== mooncake_page1_tcp
+L=   512  TTFT median    160.3 ms  (min 139.1, max 171.0)
+L=  1024  TTFT median    246.5 ms  (min 244.4, max 264.1)
+L=  2048  TTFT median    456.7 ms  (min 455.8, max 458.7)
+L=  4096  TTFT median    756.8 ms  (min 754.7, max 772.6)
+L=  8192  TTFT median   1653.3 ms  (min 1644.4, max 1653.8)
+pd_bench/lib.sh: line 42: 62876 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 62877 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

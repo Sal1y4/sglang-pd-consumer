@@ -1,0 +1,118 @@
+devices: ['NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 3090']
+0 peer access: ['-', False, False, False]
+1 peer access: [False, '-', False, False]
+2 peer access: [False, False, '-', False]
+3 peer access: [False, False, False, '-']
+PCIE cuda:0 D2H 22.3 GB/s  H2D 24.7 GB/s
+PCIE cuda:1 D2H 99645.8 GB/s  H2D 121410.0 GB/s
+PCIE cuda:2 D2H 98727.6 GB/s  H2D 115246.1 GB/s
+PCIE cuda:3 D2H 101149.4 GB/s  H2D 116019.6 GB/s
+cuda:0 -> cuda:1 (torch, no P2P => staged): 11.1 GB/s
+Filesystem      Size  Used Avail Use% Mounted on
+shm             125G  1.5M  125G   1% /dev/shm
+[run_all 07:45:23] skip fn_tcp (done)
+[run_all 07:45:23] start fn_nixl_default_ucx
+devices: ['NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 3090']
+0 peer access: ['-', False, False, False]
+1 peer access: [False, '-', False, False]
+2 peer access: [False, False, '-', False]
+3 peer access: [False, False, False, '-']
+PCIE cuda:0 D2H 22.4 GB/s  H2D 24.7 GB/s
+PCIE cuda:1 D2H 23.2 GB/s  H2D 25.3 GB/s
+PCIE cuda:2 D2H 22.5 GB/s  H2D 25.1 GB/s
+PCIE cuda:3 D2H 23.3 GB/s  H2D 25.1 GB/s
+cuda:0 -> cuda:1 (torch, no P2P => staged): 11.3 GB/s
+Filesystem      Size  Used Avail Use% Mounted on
+shm             125G  1.5M  125G   1% /dev/shm
+[run_all 07:54:30] skip fn_tcp (done)
+[run_all 07:54:30] skip fn_nixl_default_ucx (done)
+[run_all 07:54:30] start fn_hs_overlap
+[run_all 07:55:55] end fn_hs_overlap (1 min)
+[run_all 07:55:55] start fn_hs_nooverlap
+[run_all 07:57:13] end fn_hs_nooverlap (1 min)
+  request 0 (prompt 17 tokens): first difference at output token 8
+  request 2 (prompt 511 tokens): first difference at output token 2
+  request 4 (prompt 2049 tokens): first difference at output token 42
+  request 7 (prompt 6000 tokens): first difference at output token 56
+  request 11 (prompt 1000 tokens): first difference at output token 6
+  request 12 (prompt 2049 tokens): first difference at output token 41
+  request 14 (prompt 4100 tokens): first difference at output token 19
+  request 20 (prompt 2049 tokens): first difference at output token 1
+concurrent: 16/24 requests identical (1536 reference tokens)
+serial: 24/24 requests identical (1536 reference tokens)
+  request 0 (prompt 17 tokens): first difference at output token 8
+  request 2 (prompt 511 tokens): first difference at output token 2
+  request 4 (prompt 2049 tokens): first difference at output token 40
+  request 7 (prompt 6000 tokens): first difference at output token 56
+  request 10 (prompt 511 tokens): first difference at output token 46
+  request 11 (prompt 1000 tokens): first difference at output token 6
+  request 12 (prompt 2049 tokens): first difference at output token 41
+  request 20 (prompt 2049 tokens): first difference at output token 1
+concurrent: 16/24 requests identical (1536 reference tokens)
+serial: 24/24 requests identical (1536 reference tokens)
+  request 0 (prompt 17 tokens): first difference at output token 8
+  request 20 (prompt 2049 tokens): first difference at output token 1
+concurrent: 22/24 requests identical (1536 reference tokens)
+serial: 24/24 requests identical (1536 reference tokens)
+[run_all 07:57:13] PD decode args: ''
+[run_all 07:57:13] start e2_coloc
+[run_all 07:58:13] end e2_coloc (1 min)
+[run_all 07:58:13] start e2_tcp
+[run_all 07:59:20] end e2_tcp (1 min)
+[run_all 07:59:20] start e2_tcp_slice4m
+[run_all 08:00:27] end e2_tcp_slice4m (1 min)
+[run_all 08:00:27] skip e2_nixl (done)
+[run_all 08:00:27] start e2_hoststage
+[run_all 08:01:30] end e2_hoststage (1 min)
+extra TTFT over baseline (median ms), e2_coloc/coloc_page1.json
+  pd_bench/results/e2_hoststage/mooncake_page1_hoststage.json 512:    30.7  1024:    33.8  2048:    39.4  4096:    37.5  8192:    45.1
+  pd_bench/results/e2_tcp/mooncake_page1_tcp.json 512:    87.8  1024:   110.3  2048:   194.7  4096:   192.4  8192:   360.4
+  pd_bench/results/e2_tcp_slice4m/mooncake_page1_slice4m.json 512:    84.5  1024:   113.8  2048:   173.9  4096:   170.4  8192:   232.7
+[run_all 08:01:30] start cap1
+[run_all 08:03:46] end cap1 (2 min)
+[run_all 08:03:46] one-GPU capacity 1.67 req/s; rates 1 GPU: 0.67 1.2 1.5 | 2 GPUs: 1.3 2.3 3 | 4 GPUs: 2.7 4.7 6
+[run_all 08:03:46] start b1_default
+[run_all 08:03:51] start b1_mixed2048
+[run_all 08:03:56] start b1_mixed512
+[run_all 08:04:01] start b1_short_control
+[run_all 08:21:14] end b1_short_control (17 min)
+[run_all 08:21:32] end b1_default (17 min)
+[run_all 08:21:33] end b1_mixed2048 (17 min)
+[run_all 08:21:47] end b1_mixed512 (17 min)
+[run_all 08:21:47] start c2_default
+[run_all 08:32:28] end c2_default (10 min)
+[run_all 08:32:28] start c2_mixed512
+[run_all 08:43:12] end c2_mixed512 (10 min)
+[run_all 08:43:12] start pd11_tcp
+[run_all 09:05:40] end pd11_tcp (22 min)
+[run_all 09:05:40] start pd11_slice4m
+[run_all 09:20:21] end pd11_slice4m (14 min)
+[run_all 09:20:21] start pd11_hs
+[run_all 09:31:46] end pd11_hs (11 min)
+[run_all 09:31:46] start x4_coloc_mixed512
+[run_all 09:38:41] end x4_coloc_mixed512 (6 min)
+[run_all 09:38:41] start x4_pd1p3d
+[run_all 09:46:58] end x4_pd1p3d (8 min)
+[run_all 09:46:58] start x4_pd2p2d
+[run_all 09:53:59] end x4_pd2p2d (7 min)
+[run_all 09:53:59] start x4_pd3p1d
+[run_all 10:01:55] end x4_pd3p1d (7 min)
+[run_all 10:01:55] start e7_coloc_bf16
+[run_all 10:03:06] end e7_coloc_bf16 (1 min)
+[run_all 10:03:06] start e7_hs_bf16
+[run_all 10:04:20] end e7_hs_bf16 (1 min)
+[run_all 10:04:20] start e7_coloc_fp8
+[run_all 10:05:31] end e7_coloc_fp8 (1 min)
+[run_all 10:05:31] start e7_hs_fp8
+[run_all 10:06:47] end e7_hs_fp8 (1 min)
+[run_all 10:06:47] start e7_tcp_fp8
+[run_all 10:08:02] end e7_tcp_fp8 (1 min)
+extra TTFT over baseline (median ms), e7_coloc_bf16/coloc_page1_bf16.json
+  pd_bench/results/e7_hs_bf16/mooncake_page1_hs_bf16.json 1024:    49.4  4096:    55.4  8192:    58.0
+extra TTFT over baseline (median ms), e7_coloc_fp8/coloc_page1_fp8.json
+  pd_bench/results/e7_hs_fp8/mooncake_page1_hs_fp8.json 1024:    47.5  4096:    47.4  8192:    47.5
+  pd_bench/results/e7_tcp_fp8/mooncake_page1_tcp_fp8.json 1024:   102.3  4096:   125.3  8192:   118.3
+[run_all 10:08:03] start c2_8b_fp8_mixed512
+[run_all 10:26:04] end c2_8b_fp8_mixed512 (18 min)
+[run_all 10:26:05] start pd11_8b_fp8_hs
+[run_all 10:44:44] end pd11_8b_fp8_hs (18 min)

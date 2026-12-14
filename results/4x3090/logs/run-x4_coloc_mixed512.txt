@@ -1,0 +1,8 @@
+[x4_coloc_mixed512] rate=2.7 seed=1
+[x4_coloc_mixed512] rate=2.7 seed=2
+[x4_coloc_mixed512] rate=4.7 seed=1
+[x4_coloc_mixed512] rate=4.7 seed=2
+[x4_coloc_mixed512] rate=6 seed=1
+[x4_coloc_mixed512] rate=6 seed=2
+pd_bench/lib.sh: line 42: 92708 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 92707 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

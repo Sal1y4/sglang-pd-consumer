@@ -1,0 +1,5 @@
+=== coloc_page1_fp8
+L=  1024  TTFT median    250.5 ms  (min 248.9, max 255.5)
+L=  4096  TTFT median    981.7 ms  (min 981.0, max 991.0)
+L=  8192  TTFT median   2134.6 ms  (min 2131.0, max 2135.6)
+pd_bench/lib.sh: line 42: 111264 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

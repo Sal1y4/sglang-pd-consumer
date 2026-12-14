@@ -1,0 +1,52 @@
+Mon Dec 14 07:54:22 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 610.57.04              KMD Version: 610.57.04     CUDA UMD Version: 13.3     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 3090        On  |   00000000:01:00.0 Off |                  N/A |
+|  0%   33C    P8             36W /  300W |       1MiB /  24576MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+|   1  NVIDIA GeForce RTX 3090        On  |   00000000:41:00.0 Off |                  N/A |
+|  0%   39C    P8             41W /  300W |       1MiB /  24576MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+|   2  NVIDIA GeForce RTX 3090        On  |   00000000:81:00.0 Off |                  N/A |
+|  0%   34C    P8             39W /  300W |       1MiB /  24576MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+|   3  NVIDIA GeForce RTX 3090        On  |   00000000:C4:00.0 Off |                  N/A |
+|  0%   32C    P8             24W /  300W |       1MiB /  24576MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+	[4mGPU0	GPU1	GPU2	GPU3	CPU Affinity	NUMA Affinity	GPU NUMA ID[0m
+GPU0	 X 	NODE	NODE	NODE	0-127	0		N/A
+GPU1	NODE	 X 	NODE	NODE	0-127	0		N/A
+GPU2	NODE	NODE	 X 	NODE	0-127	0		N/A
+GPU3	NODE	NODE	NODE	 X 	0-127	0		N/A
+
+Legend:
+
+  X    = Self
+  SYS  = Connection traversing PCIe as well as the SMP interconnect between NUMA nodes (e.g., QPI/UPI)
+  NODE = Connection traversing PCIe as well as the interconnect between PCIe Host Bridges within a NUMA node
+  PHB  = Connection traversing PCIe as well as a PCIe Host Bridge (typically the CPU)
+  PXB  = Connection traversing multiple PCIe bridges (without traversing the PCIe Host Bridge)
+  PIX  = Connection traversing at most a single PCIe bridge
+  NV#  = Connection traversing a bonded set of # NVLinks
+GPU 0: NVIDIA GeForce RTX 3090 (UUID: GPU-150eff0c-b304-911b-e0a2-6f98ba5aa040)
+NVML: Unable to retrieve Nvlink information as all links are inActive
+GPU 1: NVIDIA GeForce RTX 3090 (UUID: GPU-6398a138-3508-f289-acdf-c76327d8e575)
+NVML: Unable to retrieve Nvlink information as all links are inActive
+GPU 2: NVIDIA GeForce RTX 3090 (UUID: GPU-19d1746e-41fc-2ae0-389e-30ca80d6df12)

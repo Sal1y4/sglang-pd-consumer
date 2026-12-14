@@ -1,0 +1,8 @@
+[c2_default] rate=1.3 seed=1
+[c2_default] rate=1.3 seed=2
+[c2_default] rate=2.3 seed=1
+[c2_default] rate=2.3 seed=2
+[c2_default] rate=3 seed=1
+[c2_default] rate=3 seed=2
+pd_bench/lib.sh: line 42: 77570 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 77569 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

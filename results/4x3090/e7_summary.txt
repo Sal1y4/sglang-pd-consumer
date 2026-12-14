@@ -1,0 +1,5 @@
+extra TTFT over baseline (median ms), e7_coloc_bf16/coloc_page1_bf16.json
+  pd_bench/results/e7_hs_bf16/mooncake_page1_hs_bf16.json 1024:    49.4  4096:    55.4  8192:    58.0
+extra TTFT over baseline (median ms), e7_coloc_fp8/coloc_page1_fp8.json
+  pd_bench/results/e7_hs_fp8/mooncake_page1_hs_fp8.json 1024:    47.5  4096:    47.4  8192:    47.5
+  pd_bench/results/e7_tcp_fp8/mooncake_page1_tcp_fp8.json 1024:   102.3  4096:   125.3  8192:   118.3

@@ -1,0 +1,6 @@
+[b1_mixed2048] rate=0.67 seed=1
+[b1_mixed2048] rate=0.67 seed=2
+[b1_mixed2048] rate=1.2 seed=1
+[b1_mixed2048] rate=1.2 seed=2
+[b1_mixed2048] rate=1.5 seed=1
+[b1_mixed2048] rate=1.5 seed=2

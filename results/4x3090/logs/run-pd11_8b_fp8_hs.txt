@@ -1,0 +1,8 @@
+[pd11_8b_fp8_hs] rate=0.67 seed=1
+[pd11_8b_fp8_hs] rate=0.67 seed=2
+[pd11_8b_fp8_hs] rate=1.2 seed=1
+[pd11_8b_fp8_hs] rate=1.2 seed=2
+[pd11_8b_fp8_hs] rate=1.5 seed=1
+[pd11_8b_fp8_hs] rate=1.5 seed=2
+pd_bench/lib.sh: line 42: 117483 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 117484 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

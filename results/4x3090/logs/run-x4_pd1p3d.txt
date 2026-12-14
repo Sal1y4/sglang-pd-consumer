@@ -1,0 +1,10 @@
+[x4_pd1p3d] rate=2.7 seed=1
+[x4_pd1p3d] rate=2.7 seed=2
+[x4_pd1p3d] rate=4.7 seed=1
+[x4_pd1p3d] rate=4.7 seed=2
+[x4_pd1p3d] rate=6 seed=1
+[x4_pd1p3d] rate=6 seed=2
+pd_bench/lib.sh: line 42: 96831 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 96832 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 96833 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 96834 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

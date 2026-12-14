@@ -1,0 +1,8 @@
+[pd11_hs] rate=1.3 seed=1
+[pd11_hs] rate=1.3 seed=2
+[pd11_hs] rate=2.3 seed=1
+[pd11_hs] rate=2.3 seed=2
+[pd11_hs] rate=3 seed=1
+[pd11_hs] rate=3 seed=2
+pd_bench/lib.sh: line 42: 89698 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 89699 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

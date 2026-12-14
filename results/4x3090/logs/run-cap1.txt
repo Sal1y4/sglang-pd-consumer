@@ -1,0 +1,2 @@
+[cap1] rate=inf seed=1
+pd_bench/lib.sh: line 42: 66775 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

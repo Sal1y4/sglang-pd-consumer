@@ -1,0 +1,12 @@
+devices: ['NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 3090']
+0 peer access: ['-', False, False, False]
+1 peer access: [False, '-', False, False]
+2 peer access: [False, False, '-', False]
+3 peer access: [False, False, False, '-']
+PCIE cuda:0 D2H 22.4 GB/s  H2D 24.7 GB/s
+PCIE cuda:1 D2H 23.2 GB/s  H2D 25.3 GB/s
+PCIE cuda:2 D2H 22.5 GB/s  H2D 25.1 GB/s
+PCIE cuda:3 D2H 23.3 GB/s  H2D 25.1 GB/s
+cuda:0 -> cuda:1 (torch, no P2P => staged): 11.3 GB/s
+Filesystem      Size  Used Avail Use% Mounted on
+shm             125G  1.5M  125G   1% /dev/shm

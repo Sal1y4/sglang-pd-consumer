@@ -1,0 +1,8 @@
+[c2_mixed512] rate=1.3 seed=1
+[c2_mixed512] rate=1.3 seed=2
+[c2_mixed512] rate=2.3 seed=1
+[c2_mixed512] rate=2.3 seed=2
+[c2_mixed512] rate=3 seed=1
+[c2_mixed512] rate=3 seed=2
+pd_bench/lib.sh: line 42: 80552 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 80553 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

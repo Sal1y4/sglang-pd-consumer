@@ -1,0 +1,7 @@
+[b1_short_control] rate=0.67 seed=1
+[b1_short_control] rate=0.67 seed=2
+[b1_short_control] rate=1.2 seed=1
+[b1_short_control] rate=1.2 seed=2
+[b1_short_control] rate=1.5 seed=1
+[b1_short_control] rate=1.5 seed=2
+pd_bench/lib.sh: line 42: 68472 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

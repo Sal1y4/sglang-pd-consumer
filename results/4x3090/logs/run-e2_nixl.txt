@@ -1,0 +1,4 @@
+=== nixl_page1_ucxdefault
+pd_bench/lib.sh: line 29: 13206 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 29: 13205 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+server at http://127.0.0.1:31000 not ready after 600s

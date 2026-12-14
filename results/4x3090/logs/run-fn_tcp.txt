@@ -1,0 +1,10 @@
+saved 24 outputs to pd_bench/results/function/default/ref/ref_serial.json
+saved 24 outputs to pd_bench/results/function/default/ref/ref_concurrent.json
+concurrent: 24/24 requests identical (1536 reference tokens)
+pd_bench/lib.sh: line 42:  3413 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+serial: 24/24 requests identical (1536 reference tokens)
+  request 0 (prompt 17 tokens): first difference at output token 8
+  request 20 (prompt 2049 tokens): first difference at output token 1
+concurrent: 22/24 requests identical (1536 reference tokens)
+pd_bench/lib.sh: line 42:  4590 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42:  4591 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1

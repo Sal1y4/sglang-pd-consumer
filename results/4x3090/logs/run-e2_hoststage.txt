@@ -1,0 +1,8 @@
+=== mooncake_page1_hoststage
+L=   512  TTFT median    103.1 ms  (min 101.9, max 106.5)
+L=  1024  TTFT median    170.0 ms  (min 169.3, max 170.6)
+L=  2048  TTFT median    301.5 ms  (min 300.6, max 302.5)
+L=  4096  TTFT median    601.9 ms  (min 601.5, max 620.5)
+L=  8192  TTFT median   1338.0 ms  (min 1337.2, max 1338.8)
+pd_bench/lib.sh: line 42: 65504 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
+pd_bench/lib.sh: line 42: 65505 Killed                  ( exec "${RUNPREFIX[@]}" "$@" ) > "$LOGDIR/$log" 2>&1
