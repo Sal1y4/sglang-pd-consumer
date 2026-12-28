@@ -1,0 +1,239 @@
+From f12b95c086e4c406558f476b0a50eb518b0118b8 Mon Sep 17 00:00:00 2001
+From: Sal1y4 <233407080+Sal1y4@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:58:13 +0900
+Subject: [PATCH] [Fix] disaggregation: Fall back to cpu_tensor when auto-sized
+ decode host_pool has no host memory budget
+
+---
+ .../sglang/srt/mem_cache/hicache_auto_size.py |  30 +++++
+ .../sglang/srt/mem_cache/kv_cache_builder.py  |  17 ++-
+ .../unit/mem_cache/test_hicache_auto_size.py  | 123 +++++++++++++++++-
+ 3 files changed, 168 insertions(+), 2 deletions(-)
+
+diff --git a/python/sglang/srt/mem_cache/hicache_auto_size.py b/python/sglang/srt/mem_cache/hicache_auto_size.py
+index d4e3057d90..0eb42884fa 100644
+--- a/python/sglang/srt/mem_cache/hicache_auto_size.py
++++ b/python/sglang/srt/mem_cache/hicache_auto_size.py
+@@ -121,6 +121,36 @@ def _estimate_hicache_bytes(
+     return total + sum(_draft_bytes(pool, draft) for draft in drafts)
+ 
+ 
++def has_auto_size_host_memory_budget(kv_cache) -> bool:
++    """Whether every rank has positive host memory left for auto-sized HiCache.
++
++    Used when decode retraction auto-selects ``host_pool`` without explicit
++    HiCache sizing so small-memory hosts or cgroup-limited containers can fall
++    back to ``cpu_tensor`` instead of aborting startup after the 10 GiB reserve.
++    """
++    kvcache_device = getattr(kv_cache, "device", None)
++    allocator = get_allocator_class_from_storage(get_allocator_type())
++    try:
++        plain_budget, hugetlb_budget = host_memory_budget_plain_hugetlb(
++            allocator, kvcache_device, auto_size=True
++        )
++    except RuntimeError:
++        budget = 0
++    else:
++        budget = host_memory_budget_from_plain_hugetlb(
++            plain_budget, hugetlb_budget, allocator, kvcache_device
++        )
++    if torch.distributed.is_initialized():
++        value = torch.tensor([1 if budget > 0 else 0], dtype=torch.int64)
++        torch.distributed.all_reduce(
++            value,
++            op=torch.distributed.ReduceOp.MIN,
++            group=get_parallel().world_group.cpu_group,
++        )
++        return bool(value.item())
++    return budget > 0
++
++
+ @contextmanager
+ def auto_size_hicache(
+     params: CacheInitParams, draft_plan: HiCacheDraftPlan | None, *, enabled: bool
+diff --git a/python/sglang/srt/mem_cache/kv_cache_builder.py b/python/sglang/srt/mem_cache/kv_cache_builder.py
+index ad8442c489..dd30728f16 100644
+--- a/python/sglang/srt/mem_cache/kv_cache_builder.py
++++ b/python/sglang/srt/mem_cache/kv_cache_builder.py
+@@ -42,7 +42,10 @@ from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
+ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+ from sglang.srt.mem_cache.events import KvEventLoraNames
+-from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
++from sglang.srt.mem_cache.hicache_auto_size import (
++    auto_size_hicache,
++    has_auto_size_host_memory_budget,
++)
+ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
+ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+ from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
+@@ -327,6 +330,18 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
+             and supports_host_pool
+             else "cpu_tensor"
+         )
++        if (
++            backend == "host_pool"
++            and not memory.enable_hierarchical_cache
++            and memory.hicache_host_memory_fraction is not None
++            and not has_auto_size_host_memory_budget(kv_cache)
++        ):
++            logger.warning(
++                "No host memory is left for an auto-sized decode retraction "
++                "host_pool after the 10 GiB reserve; falling back to "
++                "--disaggregation-decode-retraction-backup cpu_tensor."
++            )
++            backend = "cpu_tensor"
+         fields["disaggregation_decode_retraction_backup"] = backend
+ 
+     if memory.hicache_ratio is None:
+diff --git a/test/registered/unit/mem_cache/test_hicache_auto_size.py b/test/registered/unit/mem_cache/test_hicache_auto_size.py
+index b56cdaeda4..ca8adf9040 100644
+--- a/test/registered/unit/mem_cache/test_hicache_auto_size.py
++++ b/test/registered/unit/mem_cache/test_hicache_auto_size.py
+@@ -9,6 +9,7 @@ import torch
+ 
+ from sglang.srt.arg_groups.overrides import resolution_result
+ from sglang.srt.mem_cache import hicache_auto_size as sizing
++from sglang.srt.mem_cache import kv_cache_builder
+ from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+ from sglang.srt.mem_cache.device_pool_info import (
+@@ -23,7 +24,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
+ from sglang.srt.mem_cache.pool_host import base, common, rocm_budget
+ from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+-from sglang.srt.runtime_context import get_context, get_memory
++from sglang.srt.runtime_context import get_context, get_disagg, get_memory
+ from sglang.srt.server_args import ServerArgs
+ from sglang.test.ci.ci_register import register_cpu_ci
+ from sglang.test.test_utils import CustomTestCase
+@@ -270,6 +271,126 @@ class TestHiCacheAutoSize(CustomTestCase):
+             resolution_result(explicit, "hicache_host_memory_fraction", 0.8)
+         )
+ 
++    def _make_decode_tp_worker(self):
++        pool = MHATokenToKVPool(
++            size=128,
++            page_size=2,
++            dtype=torch.float16,
++            head_num=2,
++            head_dim=4,
++            layer_num=2,
++            device="cpu",
++            enable_memory_saver=False,
++        )
++        req_pool = SimpleNamespace(max_context_len=64)
++        allocator = Mock(get_kvcache=Mock(return_value=pool))
++        model_runner = SimpleNamespace(
++            mtp_draft_device_pools=[],
++            model_config=SimpleNamespace(hf_config=SimpleNamespace()),
++            spec_algorithm=SimpleNamespace(is_dspark=lambda: False),
++        )
++        return SimpleNamespace(
++            is_hybrid_swa=False,
++            get_memory_pool=lambda: (req_pool, allocator, None),
++            model_runner=model_runner,
++        )
++
++    def test_decode_retraction_auto_host_pool_falls_back_when_host_budget_empty(self):
++        """Auto-selected decode host_pool falls back to cpu_tensor with a warning
++        when no host memory remains after the 10 GiB reserve, while explicit
++        host_pool / HiCache / explicit sizing keep their requested config."""
++        tp_worker = self._make_decode_tp_worker()
++        small_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES - 1024
++        enough_host = base.HICACHE_HOST_MEMORY_RESERVE_BYTES + 1024**3
++
++        # 1. Auto-selected host_pool falls back to cpu_tensor when budget <= 0.
++        with (
++            get_context().override_server_args(disaggregation_mode="decode"),
++            patch.object(kv_cache_builder, "is_hip", return_value=False),
++            patch.object(kv_cache_builder, "uses_ssm_state", return_value=False),
++            patch.object(base, "ranks_per_host", return_value=1),
++            patch.object(base, "available_host_memory_bytes", return_value=small_host),
++            self.assertLogs(kv_cache_builder.logger, level="WARNING") as logs,
++        ):
++            backend = kv_cache_builder.resolve_decode_retraction_backup(
++                tp_worker=tp_worker
++            )
++            self.assertEqual(backend, "cpu_tensor")
++            self.assertEqual(
++                get_disagg().disaggregation_decode_retraction_backup, "cpu_tensor"
++            )
++            self.assertEqual(get_memory().hicache_ratio, 2.0)
++        self.assertTrue(any("cpu_tensor" in m for m in logs.output))
++
++        # 2. Auto-selected host_pool stays host_pool when budget > 0.
++        with (
++            get_context().override_server_args(disaggregation_mode="decode"),
++            patch.object(kv_cache_builder, "is_hip", return_value=False),
++            patch.object(kv_cache_builder, "uses_ssm_state", return_value=False),
++            patch.object(base, "ranks_per_host", return_value=1),
++            patch.object(base, "available_host_memory_bytes", return_value=enough_host),
++        ):
++            backend = kv_cache_builder.resolve_decode_retraction_backup(
++                tp_worker=tp_worker
++            )
++            self.assertEqual(backend, "host_pool")
++
++        # 3. Unreadable cgroup (RuntimeError) during auto-selection also falls back.
++        with (
++            get_context().override_server_args(disaggregation_mode="decode"),
++            patch.object(kv_cache_builder, "is_hip", return_value=False),
++            patch.object(kv_cache_builder, "uses_ssm_state", return_value=False),
++            patch.object(base, "ranks_per_host", return_value=1),
++            patch.object(
++                base,
++                "available_host_memory_bytes",
++                side_effect=RuntimeError("cgroup unreadable"),
++            ),
++            self.assertLogs(kv_cache_builder.logger, level="WARNING"),
++        ):
++            backend = kv_cache_builder.resolve_decode_retraction_backup(
++                tp_worker=tp_worker
++            )
++            self.assertEqual(backend, "cpu_tensor")
++
++        # 4. Explicit host_pool, explicit HiCache, or explicit hicache sizing do not fall back.
++        explicit_size = ServerArgs(
++            model_path="dummy", disaggregation_mode="decode", hicache_size=1
++        )
++        explicit_size.resolve_once()
++        self.assertIsNone(
++            resolution_result(explicit_size, "hicache_host_memory_fraction", 0.8)
++        )
++        for overrides in (
++            dict(
++                disaggregation_mode="decode",
++                disaggregation_decode_retraction_backup="host_pool",
++            ),
++            dict(
++                disaggregation_mode="decode",
++                enable_hierarchical_cache=True,
++            ),
++            dict(
++                disaggregation_mode="decode",
++                hicache_size=1,
++                hicache_host_memory_fraction=None,
++            ),
++        ):
++            with (
++                self.subTest(overrides=overrides),
++                get_context().override_server_args(**overrides),
++                patch.object(kv_cache_builder, "is_hip", return_value=False),
++                patch.object(kv_cache_builder, "uses_ssm_state", return_value=False),
++                patch.object(base, "ranks_per_host", return_value=1),
++                patch.object(
++                    base, "available_host_memory_bytes", return_value=small_host
++                ),
++            ):
++                backend = kv_cache_builder.resolve_decode_retraction_backup(
++                    tp_worker=tp_worker
++                )
++                self.assertEqual(backend, "host_pool")
++
+ 
+ class TestRocmPinnableShare(CustomTestCase):
+     def test_hip_host_malloc_pools_fit_the_free_gtt(self):
+-- 
+2.43.0
+

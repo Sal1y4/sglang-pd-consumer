@@ -2,77 +2,123 @@
 
 ## 环境与方法
 
-- 硬件：Vast.ai 4×RTX 3090（PCIe 4.0 x16，每卡 D2H 约 22 GB/s、H2D 约 25 GB/s，卡间无 P2P）。开发和功能验证在单张 RTX 5070（WSL2）上完成。
-- 软件：SGLang 1.0.0，Mooncake TransferEngine 0.3.14（TCP），NIXL 1.6.0。
-- 模型：Qwen3-4B（主实验），Qwen3-8B + FP8 KV（附加组）。
-- 负载：随机数据集，输入约 4096 token、输出约 512 token，泊松到达。请求速率按实测单卡饱和吞吐 C（1.67 req/s）取 0.4C、0.7C、0.9C，再乘以卡数。每个点 150 个请求、2 个种子，表中取均值。
-- SLO：TTFT ≤ 1 s 且 TPOT ≤ 30 ms。goodput 指每秒满足 SLO 的请求数。
-- 公平对比：不分离基线和 PD decode 使用相同的调度器开关；路由器对两种部署是同一个实现。
+- **硬件**：Vast.ai 4×RTX 3090（PCIe 4.0 x16，每卡 D2H 约 22.4–23.3 GB/s、H2D 约 24.7–25.3 GB/s，卡间 `can_device_access_peer` 全为 `False`，PyTorch 单流跨卡 staged 拷贝实测 **11.3 GB/s**）。开发、功能验证与碎片打包微基准在本地单张 RTX 5070（WSL2，PCIe D2H 38.9 / H2D 54.9 GB/s）完成。
+- **软件**：SGLang 1.0.0，Mooncake TransferEngine 0.3.14（TCP），NIXL 1.6.0。
+- **模型**：Qwen3-4B（主实验），Qwen3-8B + FP8 KV（附加组）。
+- **负载**：`bench_serving` 随机数据集（`--random-input-len 4096 --random-output-len 512 --random-range-ratio 0.125`），实际输入在 **512–4096 token 均匀分布（均值 ~2350）**，输出在 **64–512 token 均匀分布（均值 ~290）**，泊松到达。长短 prompt 混合会放大不分离部署下 prefill 对 decode 的阻塞。请求速率按实测单卡饱和吞吐 C（1.67 req/s）取 0.4C、0.7C、0.9C 再乘以卡数，每个点 150 请求 × 2 种子。
+- **SLO 与 Goodput**：默认基准为 `TTFT ≤ 1 s` 且 `TPOT ≤ 30 ms`（TPOT 为单请求平均 ITL），同时通过 [slo_sweep.py](../pd_bench/slo_sweep.py) 扫描 `TTFT ∈ {1s, 2s}` × `TPOT ∈ {15, 20, 25, 30} ms` 多档交互式 SLO。
+- **公平对比**：真双卡验证确认 decode overlap 调度无崩溃，所有 4×3090 压测均保留相同调度器开关；不分离基线主动补充 `--enable-mixed-chunk`（chunk 512）以消除默认不交错偏置；两种部署共用同一路由器 `pd_bench/router.py`。
 
-## 结果 1：KV 传输是瓶颈（单请求，P、D 各占一张卡）
+---
+
+## 结果 1：KV 传输是核心瓶颈（单请求，P=GPU0，D=GPU1）
+
+![KV Transfer Comparison](figures/kv_transfer_comparison.png)
 
 PD 比不分离多出来的 TTFT（中位数，ms）：
 
-| 传输路径 | 512 | 1024 | 2048 | 4096 | 8192 |
-|---|---|---|---|---|---|
-| Mooncake TCP（默认） | +88 | +110 | +195 | +192 | +360 |
-| Mooncake TCP，切片调到 4 MiB | +85 | +114 | +174 | +170 | +233 |
-| hoststage | +31 | +34 | +39 | +38 | +45 |
+| 传输路径 | 512 | 1024 | 2048 | 4096 | 8192 | 实测发送带宽 | 暴露延迟 p50 / p90 |
+|---|---|---|---|---|---|---|---|
+| Mooncake TCP（默认） | +88 | +110 | +195 | +192 | +360 | 1.1 GB/s | 175 / 340 ms |
+| Mooncake TCP（4 MiB 切片） | +85 | +114 | +174 | +170 | +233 | 1.3 GB/s | 154 / 215 ms |
+| **hoststage（双缓冲）** | **+31** | **+34** | **+39** | **+38** | **+45** | **12.7 GB/s** | **19 / 20 ms** |
 
-连接器打点（发送耗时 / 数据量）：TCP 1.1 GB/s，切片版 1.3 GB/s，hoststage 12.7 GB/s。真正暴露在 TTFT 里的传输时间（最后一块发送结束减去入队时间）：TCP 175 ms，hoststage 19 ms。
+- `hoststage` 实测发送带宽达 **12.7 GB/s（TCP 的 11.5×）**，且**高于 PyTorch 单流跨卡 staged 拷贝的 11.3 GB/s**——这直接来自双缓冲流水线将第 `i+1` 片的 D2H 与第 `i` 片的 H2D 重叠。
+- 分块 prefill 时，前面 chunk 的传输与后续 chunk 的计算重叠，因此不能直接用“KV 字节数 / 额外 TTFT”算带宽，必须以连接器打点（`xfer_log.py`）的 `send GB/s` 与末 chunk 的 `exposed ms` 为准。
 
-分块 prefill 时，前面块的传输和后面块的计算是重叠的，所以额外 TTFT 不能直接换算成带宽，必须看打点数据。
+---
 
-## 结果 2：2 张卡，1P1D 与 2 个不分离副本
+## 结果 2：2 卡与 4 卡多档 SLO 有效吞吐（Goodput）
 
-| 配置 | 速率 | goodput | TTFT p50 | TPOT p99 | ITL p99 |
-|---|---|---|---|---|---|
-| 不分离 ×2 | 1.3 | 1.29 | 402 ms | 27.7 ms | 82 ms |
-| 不分离 ×2 | 3.0 | 0.98 | 526 ms | 55.9 ms | 532 ms |
-| PD，TCP | 1.3 | 0.31 | 1436 ms | 17.3 ms | 19 ms |
-| PD，切片 4 MiB | 1.3 | 0.61 | 1267 ms | 17.5 ms | 20 ms |
-| PD，hoststage | 1.3 | 1.13 | 590 ms | 17.2 ms | 20 ms |
-| PD，hoststage | 3.0 | 0.56 | 3310 ms | 20.6 ms | 28 ms |
+![SLO-Tier Goodput on 4x3090](figures/slo_goodput_4x3090.png)
 
-- 传输路径决定 PD 能不能用：同样 1.3 req/s，hoststage 的 goodput 是 TCP 的 3.6 倍。TCP 和切片版在负载下，请求要在传输队列里排 5 到 7 秒（打点 queue p50），hoststage 不到 1 ms。
-- PD 让 decode 的尾延迟非常稳定：ITL p99 约 20 到 28 ms，不分离是 82 到 532 ms，因为长 prefill 不再插进 decode 批次。
-- 但 1P1D 只有一张卡做 prefill，高负载时 TTFT 排队，goodput 反而不如 2 个副本。PD 的收益取决于 P/D 比例，于是有了 4 卡实验。
+### 2 卡：1P1D 与 2 个不分离副本（Qwen3-4B，TTFT ≤ 1 s）
 
-## 结果 3：4 张卡的 xPyD 比例
+| 配置 | 速率 | Goodput (`TPOT≤30`) | Goodput (`TPOT≤20`) | TTFT p50 | TPOT p99 | ITL p99 |
+|---|---|---|---|---|---|---|
+| 不分离 ×2（default） | 1.3 | 1.29 | 0.97 | 402 ms | 27.7 ms | 82 ms |
+| 不分离 ×2（mixed512） | 2.3 | 1.25 | 0.27 | 661 ms | 50.4 ms | 100 ms |
+| 不分离 ×2（default） | 3.0 | 0.98 | 0.08 | 526 ms | 55.9 ms | 532 ms |
+| PD，TCP | 1.3 | 0.31 | 0.31 | 1436 ms | 17.3 ms | 19 ms |
+| PD，切片 4 MiB | 1.3 | 0.61 | 0.61 | 1267 ms | 17.5 ms | 20 ms |
+| **PD，hoststage** | **1.3** | **1.13** | **1.13** | 590 ms | 17.2 ms | 20 ms |
+| **PD，hoststage** | **2.3** | **1.00** | **0.97** | 1058 ms | 19.7 ms | 26 ms |
+| **PD，hoststage** | **3.0** | **0.56** | **0.53** | 3310 ms | 20.6 ms | 28 ms |
 
-| 配置 | goodput（2.7 / 4.7 / 6.0 req/s） | ITL p99（6.0 req/s） |
-|---|---|---|
-| 不分离 ×4（mixed chunk 512） | 2.46 / 2.65 / 1.65 | 102 ms |
-| 1P3D | 0.97 / 0.07 / 0.06 | 17 ms |
-| 2P2D | 2.41 / 2.68 / 2.00 | 28 ms |
-| 3P1D | 2.09 / 0.98 / 0.58 | 34 ms |
+- **传输路径决定 PD 能否工作**：在 1.3 req/s 下，`hoststage` goodput 是默认 TCP 的 **3.6×**；TCP 与切片版在负载下传输队列排队中位数高达 **5.0–6.7 秒**，而 `hoststage` 仅 **0.6 ms**。
+- **SLO 松紧决定 PD 与不分离的胜负边界**：在宽松 SLO（`TPOT ≤ 30 ms`）下，1P1D 因只有单卡做 prefill，高负载 TTFT 排队导致 goodput 不如 2 副本不分离；但收紧至交互式体验要求的 **`TPOT ≤ 20 ms`（50 tok/s）** 后，2.3 req/s 下 1P1D `hoststage` goodput（**0.97**）反超不分离 `mixed512`（0.27）达 **3.6×**、反超 `default`（0.44）达 **2.2×**。
 
-- 2P2D 对比 4 个混批不分离副本：TPOT ≤ 20 ms 时 goodput 约为 3 倍，放宽到 30 ms 时持平（每点 2 次运行）；高负载下 ITL p99 从 102 ms 降到 28 ms。
-- 1P3D 被 prefill 卡住，3P1D 被 decode 卡住。在这个输入/输出比例下，P 和 D 的算力需求接近 1:1。
+### 4 卡：xPyD 配比与紧 SLO 优势（Qwen3-4B，TTFT ≤ 1 s）
 
-## 结果 4：负载下的 KV 碎片化
+![Decode ITL CDF and xPyD](figures/decode_itl_tail_cdf.png)
 
-- 单请求时，每次传输是 72 个 2 MiB 的连续块，hoststage 达到 12.7 GB/s。
-- 负载下 KV 池碎片化，块缩到 p10 2 KiB、p50 4 KiB，hoststage 实际发送带宽掉到 3.3 GB/s（8B FP8 时为 2.1 GB/s），原因是每块一次 `cudaMemcpyAsync` 的固定开销占了主导。
-- 1P3D 时 decode 池较空，块更大（p50 344 KiB），带宽回到 10 GB/s，印证了这个解释。
-- 下一步：在 GPU 上用 gather kernel 把碎块打包成连续缓冲，再一次拷出（或用 `cudaMemcpyBatchAsync`）。
+| 配置 | Goodput `TPOT≤30` (2.7 / 4.7 / 6.0) | Goodput `TPOT≤20` (2.7 / 4.7 / 6.0) | ITL p99 (6.0 req/s) |
+|---|---|---|---|
+| 不分离 ×4（mixed512） | 2.46 / 2.65 / 1.65 | 2.03 / 0.86 / 0.28 | 102 ms |
+| 1P3D | 0.97 / 0.07 / 0.06 | 0.97 / 0.07 / 0.06 | 17 ms |
+| **2P2D（hoststage）** | **2.41 / 2.68 / 2.00** | **2.41 / 2.67 / 1.99** | **28 ms** |
+| 3P1D | 2.09 / 0.98 / 0.58 | 1.42 / 0.10 / 0.06 | 34 ms |
 
-## 结果 5：Qwen3-8B + FP8 KV
+- **紧 SLO 下显著优势（约 3.1×）**：在 `TTFT ≤ 1 s, TPOT ≤ 20 ms` 下，2P2D 在 4.7 req/s 达到 **2.67 vs 0.86（3.1×）**；在 6.0 req/s 下均值 1.99 vs 0.28（2 种子方差较大，详见下方配对分析）；放宽至 `TPOT ≤ 30 ms` 时 4.7 req/s 两边持平（2.68 vs 2.65），6.0 req/s 下 2P2D 高 21%（2.00 vs 1.65）；若放宽至 `TTFT ≤ 2 s, TPOT ≤ 20 ms`，4.7 req/s 下达 **3.42 vs 0.92（3.7×）**。
+- **配对种子（Paired-Seed）统计说明**：`REPORT.md` 中高负载点（如 6.0 req/s）的 2 种子标准差较大（2P2D `2.00 ± 1.64` vs 不分离 `1.65 ± 1.72`），并非噪声，而是 150 请求短窗下泊松采样波动所致——`seed 2` 随机抽到的平均输入比 `seed 1` 长 9%（2495 vs 2286 token）且到达时间窗短 18%（等价 token 到达率高出约 30%），把两种系统同时推过饱和拐点。**按相同 seed 配对比较**，6.0 req/s 下 2P2D 在两个 seed 上均占优：
+  - `seed 1`：`3.16 vs 2.87`（+10%，ITL p99：27.3 vs 96.4 ms）
+  - `seed 2`：`0.85 vs 0.44`（+93%，ITL p99：28.7 vs 107.6 ms）
+- **ITL CDF 的物理含义**：从原始逐 token ITL CDF 可见，即使开启 `--enable-mixed-chunk`（512），高负载下不分离基线仍有约 20% 的 decode step 落在 88–108 ms 平台（被 prefill 分块打断）；而 PD 将整条曲线锁在 20–28 ms 区间内。
 
-- FP8 让 KV 字节数减半，hoststage 的额外 TTFT 从 49 到 58 ms 降到约 47 ms；TCP 下 FP8 的额外 TTFT 约 100 到 125 ms。
-- 负载下（2 卡，0.67 req/s）：PD goodput 0.40，不分离 0.36（+11%）；TPOT p99 分别为 23 ms 和 39 ms。
+---
 
-## 排错记录
+## 结果 3：负载下的 KV 碎片化与 Triton 打包优化
 
-- Mooncake TCP 默认切片太小，每片的固定开销大。把切片调大能改善约 35%，但上限受 TCP 协议栈限制。
-- `MC_FORCE_SHM` 看起来“几乎没有开销”，实际上一个字节都没传成：SHM 传输共享的是主机内存段，而 KV 在显存里。
-- NIXL：UCX 默认配置在 P、D 共卡时并发崩溃；在租用的容器里，UCX 后端 60 秒内初始化不了；`UCX_TLS=sm` 因为共享内存传输不支持 NIXL 要求的对端错误处理，建不起端点。
-- decode 的 overlap 调度在 P、D 共用一张卡时会触发 illegal memory access（需要 overlap 和 CUDA graph 同时开着），在两张卡上没有复现。
-- 租机过程中遇到的问题：python-build-standalone 没有 `os.memfd_create`（改为通过 libc 调用，并默认用 /dev/shm）；压测工具的 random 数据集在离线时需要 ShareGPT 文件；探针曾把失败请求当成快速成功（已加检测）。
+- **4×3090 发现二次瓶颈**：单请求时每次发送 72 个 2 MiB 连续块，`hoststage` 达 12.7 GB/s；但高负载下 KV 池碎片化，块大小缩至 p10 2 KiB、p50 4 KiB，逐块 `cudaMemcpyAsync` 的 launch 开销主导，实际带宽掉到 **3.3 GB/s**（8B FP8 为 2.1 GB/s，3P1D 因汇聚叠加单线程接收掉到 1.4 GB/s）。作为印证，1P3D 时 decode 池较空、块更大（p50 344 KiB），带宽回到 **10.2 GB/s**。
+  - **同载荷（固定 288 MiB）定量对照**：从 4×3090 原始 `xfer` 日志筛选单次传输恰好为 288 MiB 的调用，对比连续组（`block p50 > 4 KiB`）与碎片组（`block p50 ≤ 4 KiB`）：
+    - `1P1D`：连续组（n=360，中位 144 块）中位耗时 **19.12 ms**；碎片组（n=85，中位 12,096 块）中位耗时 **153.85 ms（慢 8.0×）**。所有 ≥1 MiB 调用中，碎片组仅占 **18.9% 的传输字节**，却吃掉了 **67.5% 的累计引擎时间**。
+    - `2P2D`：连续组（n=417，中位 72 块）中位耗时 **18.93 ms**；碎片组（n=48，中位 13,428 块）中位耗时 **184.31 ms（慢 9.7×）**。碎片组仅占 **9.6% 的传输字节**，却占用了 **53.1% 的累计引擎时间**。
+- **Triton GPU Gather/Scatter 打包实现与验证**：已在 [host_staged_transfer_engine.py](../src/host_staged_transfer_engine.py) 中实现 `SGLANG_HOSTSTAGE_PACK=auto` 路径——当平均块低于 256 KiB 且两端均为显存时，sender 用 Triton kernel 将碎块聚合成连续 device staging buffer 后单次大 DMA 拷入共享 slab，receiver 单次拷入后 scatter 还原。
+  - 在本地单卡 RTX 5070 碎片池负载（`exp_pack.sh`，中位块 2 KiB）下实测：发送带宽由 **1.5 GB/s 提升至 4.4 GB/s**，exposed 延迟 p90 由 **766.8 ms 降至 120.7 ms**，且通过 `test_hoststage_engine.py` 逐字节比对与 `SGLANG_HOSTSTAGE_VERIFY=1` CRC32 校验（4×3090 端到端 `p8` 脚本已就绪）。
 
-## 已知问题（可作为上游 issue）
+---
 
-- decode 端 host_pool 固定预留约 10 GiB 内存，小内存机器启动失败。
-- Mooncake TCP 默认切片过小，同机传输时建议更大的默认值，或在文档中说明。
-- decode overlap 调度 + CUDA graph 在 P、D 共卡时出现 illegal memory access。
-- 压测工具的 random 数据集隐式依赖 ShareGPT 下载，离线时报错信息不清楚。
+## 结果 4：Qwen3-8B + FP8 KV（2 卡）
+
+- FP8 将 KV 字节数减半，`hoststage` 额外 TTFT 从 49–58 ms 降至约 **47 ms**（TCP 下仍需 102–125 ms）。
+- 负载下（1.2 req/s）：在 `TTFT ≤ 1 s, TPOT ≤ 30 ms` 下 1P1D goodput 为 **0.35 vs 0.19（1.9×）**；收紧至 `TPOT ≤ 25 ms` 后扩大至 **0.35 vs 0.04（8.6×）**（`TTFT ≤ 2 s, TPOT ≤ 25 ms` 下 **0.73 vs 0.10，7.5×**），TPOT p99 由 65 ms 降至 26 ms。
+
+---
+
+## 结果 5：基于 SGLang `main` 的 Host-First PD 演进（RTX 5070 验证）
+
+![Host-First One-Hop Direct Write and Chunked Restore](figures/hostfirst_direct_write_5070.png)
+
+在无 P2P/RDMA 的消费卡场景下，KV 传输天然必经主机内存；进一步把解码端主机内存升级为正式的 KV 接收层（Host-First PD），在预填充排队期间不占 Decode GPU 显存，并消除中转 slab 拷贝：
+
+1. **Mooncake `tv2` 双目标注册与 Host Abort 泄漏修复**：
+   - 在严格保持 `tv1` 冻结（`test_disaggregation_wire.py` 110 项全通过）的前提下新增 `mooncake/wire/v2.py`，双注册 GPU KV 与 Host KV 缓冲区，按请求 `KVTransferDestination` 选址；旧 `tv1` prefill 自动回退 `DEVICE`，缺失目标区间显式抛 `ValueError`（杜绝 `rebootstrap` 将 device page id 静默写进 host 基址）。
+   - 修复部分 `send_metadata` publish / 传输失败后不回 ACK 导致的 host 页永久泄漏（记录已尝试 peer、HOST 强制 `force_arm=True`、`_do_release` 清理延迟追踪器），6 项定向单测验证零泄漏。
+2. **同机 `P GPU → D Shared Host Pool` 一跳直写**：
+   - Decode 侧 `ShmHostTensorAllocator` 通过 Unix socket `SCM_RIGHTS` 导出 `memfd`，Prefill 侧 `mmap` 后执行 `cudaHostRegisterMapped` + `cudaHostGetDevicePointer`（显式区分 `host_ptr` 与 `dev_ptr`，兼容 WSL2/WDDM UVA 映射）。
+   - 混合分发：`<64 KiB` 走 2D tile 并行 Triton `.cs` UVA 写核（复用锁页元数据缓冲），`≥64 KiB` 走硬件 Copy Engine `cudaMemcpyAsync` D2H；保留 2-hop slab 回退与超时隔离。
+   - **RTX 5070 128 MiB 离散块实测（[bench_hostfirst_direct.py](../pd_bench/bench_hostfirst_direct.py)）**：
+
+| 块大小（128 MiB 总载荷） | 2-Hop Slab 带宽 | 一跳直写带宽 | 加速比 | 字节校验 |
+|---|---|---|---|---|
+| 2 KiB（65,536 块） | 1.06 GB/s | **11.82 GB/s** | **11.17×** | 100% 精确 |
+| 4 KiB（32,768 块） | 1.92 GB/s | **14.85 GB/s** | **7.73×** | 100% 精确 |
+| 64 KiB（2,048 块） | 7.40 GB/s | **14.50 GB/s** | **1.96×** | 100% 精确 |
+| 128 KiB（1,024 块） | 8.13 GB/s | **21.17 GB/s** | **2.60×** | 100% 精确 |
+| 4 MiB（32 块） | 9.89 GB/s | **36.54 GB/s** | **3.69×**（94% PCIe 上限） | 100% 精确 |
+
+3. **有界分块 Restore（`SGLANG_DISAGG_HOST_RESTORE_CHUNK_TOKENS=1024`）与 Admission 守卫**：
+   - 活跃 decode 期间按 FIFO 每次仅提交不超过 `chunk_tokens`（页对齐，跨 TP/CP rank 确定性一致）的 H2D 块，decode 空闲时一次性全量恢复；保持 `retraction_backup` 非空直至末块提交以防止未启动或半恢复请求被误入批，abort 时先同步最后一块事件再释放 host 页。
+   - **真实双进程 SGLang 1P1D 端到端校验（RTX 5070，Qwen3-0.6B，`threshold=0` + `SGLANG_HOSTSTAGE_VERIFY=1`）**：
+     - `page_size=64` 与 `page_size=1` 下，17–8192 token 串行 **8/8 与 colocated 基线逐 token 一致**，日志确认命中一跳直写且零 CRC 错配。
+     - 450-token 活跃 decode 流中并发注入 8192-token 请求（注：单卡双进程含 prefill 共卡干扰，仅验证机制与尖峰趋势）：`chunk=0` 最大 ITL **23.31 ms**，`chunk=1024` 降至 **15.31 ms（-34.3%）**，输出逐 token 一致且后续请求验证零 host 池泄漏。
+
+---
+
+## 排错记录与上游问题线索
+
+- **Mooncake TCP / SHM**：默认切片过小导致同机仅 ~1 GB/s；`MC_FORCE_SHM` 面向 host memory segment 而非 GPU KV pool，启用后所有发送立即失败。
+- **NIXL / UCX**：同卡默认 UCX 并发触发 illegal memory access；容器内默认初始化超 60 s；`UCX_TLS=sm` 因共享内存传输不支持 NIXL 要求的对端错误处理而无法建链。
+- **Decode Overlap + CUDA Graph 竞态（F7）**：同卡 P/D 共享 GPU 时，overlap 调度 + CUDA graph + 快速 KV 到达触发 `illegal memory access`；在 4×3090 真双卡（P=GPU0, D=GPU1）上未复现。
+- **小内存/cgroup 容器 Decode 启动失败（F2，已修复见 `patches/01-*`）**：decode 自动选择 `host_pool` 作为 retraction backup 时固定预留 10 GiB 主机内存，在预算不足容器内启动即报错；已实现多 rank 一致性预算探测并在仅用于 retraction 的自动路径下降级为 `cpu_tensor` + warning（7/7 单测通过）。
+- **租机工程细节**：`python-build-standalone` 缺少 `os.memfd_create`（改为 libc 调用并优先 `/dev/shm`）；`bench_serving` 随机数据集离线需预下载 ShareGPT；探针增加 error/abort 帧检测避免将失败请求误计为极快首 token。

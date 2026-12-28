@@ -47,6 +47,102 @@ from sglang.srt.utils.network import NetworkAddress, get_free_port
 logger = logging.getLogger(__name__)
 
 _DEFAULT = 4  # cudaMemcpyDefault: direction inferred from the (UVA) pointers
+# Debug: the receiver reads every destination back after the copy and the
+# sender compares a CRC of it with the source bytes (slow; correctness only).
+_VERIFY = os.environ.get("SGLANG_HOSTSTAGE_VERIFY", "0") == "1"
+
+
+# Packing: under load the KV pool fragments and one request's KV becomes
+# thousands of 2-4 KiB blocks; one cudaMemcpyAsync per block then costs more
+# than the bytes. "auto" packs a piece when its mean block is below
+# SGLANG_HOSTSTAGE_PACK_BELOW_KB: a GPU kernel gathers the blocks into a
+# contiguous device buffer, one D2H copy fills the slab; the receiver does one
+# H2D copy and a GPU scatter. Only for device memory on both ends.
+_PACK = os.environ.get("SGLANG_HOSTSTAGE_PACK", "auto")
+_PACK_BELOW = int(os.environ.get("SGLANG_HOSTSTAGE_PACK_BELOW_KB", "256")) << 10
+
+_copy_kernel = None
+
+
+def _get_copy_kernel():
+    """Triton kernel: program i copies lens[i] 8-byte words from srcs[i] to dsts[i]."""
+    global _copy_kernel
+    if _copy_kernel is None:
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def _copy_blocks(srcs, dsts, nwords, BLOCK: tl.constexpr):
+            i = tl.program_id(0)
+            s = tl.load(srcs + i).to(tl.pointer_type(tl.int64))
+            d = tl.load(dsts + i).to(tl.pointer_type(tl.int64))
+            n = tl.load(nwords + i)
+            for j in range(0, n, BLOCK):
+                o = j + tl.arange(0, BLOCK)
+                m = o < n
+                tl.store(d + o, tl.load(s + o, mask=m), mask=m)
+
+        _copy_kernel = _copy_blocks
+    return _copy_kernel
+
+
+def _launch_copy(srcs, dsts, lens, device, stream):
+    """Batched device->device copy of 8-byte-aligned blocks (numpy int64 arrays)."""
+    import numpy as np
+
+    meta = torch.from_numpy(np.stack([srcs, dsts, lens // 8])).to(device, non_blocking=True)
+    _get_copy_kernel()[(len(srcs),)](meta[0], meta[1], meta[2], BLOCK=512, num_warps=4)
+
+
+class _Ranges:
+    """Registered buffers and whether they are device memory, for fast
+    vectorized "are all these blocks on the GPU?" checks."""
+
+    class _Attr(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_int), ("device", ctypes.c_int),
+                    ("devicePointer", ctypes.c_void_p), ("hostPointer", ctypes.c_void_p),
+                    # newer CUDA appends reserved words: room so the call cannot write past us
+                    ("_reserved", ctypes.c_char * 256)]
+
+    def __init__(self, cudart):
+        self.cudart = cudart
+        self.items = []  # (start, end)
+        self.starts = self.ends = None
+
+    def add(self, ptr: int, length: int):
+        import numpy as np
+
+        a = self._Attr()
+        if self.cudart.cudaPointerGetAttributes(ctypes.byref(a), ctypes.c_void_p(ptr)) != 0:
+            return
+        if a.type != 2:  # cudaMemoryTypeDevice
+            return
+        self.items = sorted(self.items + [(ptr, ptr + length)])
+        self.starts = np.array([s for s, _ in self.items], dtype=np.int64)
+        self.ends = np.array([e for _, e in self.items], dtype=np.int64)
+
+    def all_device(self, ptrs, lens) -> bool:
+        import numpy as np
+
+        if self.starts is None:
+            return False
+        i = np.searchsorted(self.starts, ptrs, side="right") - 1
+        return bool(((i >= 0) & (ptrs + lens <= self.ends[np.maximum(i, 0)])).all())
+
+
+def _crc_regions(cudart, regions) -> int:
+    """CRC32 over (ptr, n) regions, device or host, read with a blocking copy."""
+    import zlib
+
+    crc = 0
+    for ptr, n in regions:
+        buf = (ctypes.c_char * n)()
+        err = cudart.cudaMemcpy(ctypes.c_void_p(ctypes.addressof(buf)), ctypes.c_void_p(ptr),
+                                ctypes.c_size_t(n), ctypes.c_int(_DEFAULT))
+        if err:
+            raise RuntimeError(f"cudaMemcpy readback failed ({err})")
+        crc = zlib.crc32(buf, crc)
+    return crc
 
 
 def _load_cudart():
@@ -142,6 +238,8 @@ class HostStagedTransferEngine(KVTransferEngine):
         )
         self.shm_dir = None if d == "memfd" else d
         self.cudart = _load_cudart()
+        self.cudart.cudaPointerGetAttributes.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        self._ranges = _Ranges(self.cudart)
         self.ctx = zmq.Context.instance()
 
         # Receiver side: a ROUTER socket served by one copy thread.
@@ -165,14 +263,17 @@ class HostStagedTransferEngine(KVTransferEngine):
         self.stats = {"bytes": 0, "calls": 0, "seconds": 0.0}
 
     # ------------------------------------------------------------------ setup
+    # Nothing to pin: every copy goes through the engine's own slabs. The
+    # ranges only tell the packed path which blocks live in device memory.
     def register(self, ptr: int, length: int) -> None:
-        pass  # nothing to pin: every copy goes through the engine's own slabs
+        self._ranges.add(ptr, length)
 
     def deregister(self, ptr: int) -> None:
         pass
 
     def batch_register(self, ptrs: List[int], lengths: List[int]) -> None:
-        pass
+        for p, n in zip(ptrs, lengths):
+            self._ranges.add(p, n)
 
     def batch_deregister(self, ptrs: List[int]) -> int:
         return 0
@@ -251,26 +352,77 @@ class HostStagedTransferEngine(KVTransferEngine):
         if piece:
             yield piece
 
+    def _pack_arrays(self, buffers, dsts, lengths):
+        """numpy (src, dst, len) when this call should take the packed path."""
+        if _PACK == "0" or len(buffers) < 2:
+            return None
+        import numpy as np
+
+        s = np.asarray(buffers, dtype=np.int64)
+        d = np.asarray(dsts, dtype=np.int64)
+        n = np.asarray(lengths, dtype=np.int64)
+        if _PACK != "1" and n.mean() >= _PACK_BELOW:
+            return None
+        if n.max() > self.slab_bytes or ((s | d | n) & 7).any() or not self._ranges.all_device(s, n):
+            return None
+        return s, d, n
+
+    def _packed_pieces(self, s, d, n):
+        """Split at block boundaries into slab-sized pieces; yields arrays + slab offsets."""
+        import numpy as np
+
+        end = np.cumsum(n)
+        start = 0
+        while start < len(n):
+            base = end[start] - n[start]
+            stop = int(np.searchsorted(end, base + self.slab_bytes, side="right"))
+            offs = end[start:stop] - n[start:stop] - base
+            yield s[start:stop], d[start:stop], n[start:stop], offs, int(end[stop - 1] - base)
+            start = stop
+
+    def _staging(self):
+        buf = getattr(self._tls, "staging", None)
+        if buf is None:
+            buf = self._tls.staging = torch.empty(self.slab_bytes, dtype=torch.uint8, device=f"cuda:{self.gpu_id}")
+        return buf
+
     def _transfer(self, session_id, buffers, dsts, lengths):
         stream = self._stream()
         sock = self._sock(session_id)
+        packed = self._pack_arrays(buffers, dsts, lengths)
         pair = self._take_pair()
         try:
-            pending = None  # (slab index) whose request is in flight
-            for i, piece in enumerate(self._pieces(buffers, dsts, lengths)):
+            inflight, pending = False, None  # a request is out; its piece (for VERIFY)
+            pieces =self._packed_pieces(*packed) if packed is not None else self._pieces(buffers, dsts, lengths)
+            for i, piece in enumerate(pieces):
                 slab = self._own[pair[i % 2]]
                 # D2H into this slab; the other slab may still be read by the peer.
-                for src, _, n, off in piece:
-                    err = self.cudart.cudaMemcpyAsync(slab.ptr + off, src, n, _DEFAULT, stream.cuda_stream)
+                if packed is not None:
+                    s, d, n, offs, total = piece
+                    staging = self._staging()
+                    with torch.cuda.stream(stream):
+                        _launch_copy(s, offs + staging.data_ptr(), n, staging.device, stream)
+                    err = self.cudart.cudaMemcpyAsync(slab.ptr, staging.data_ptr(), total, _DEFAULT, stream.cuda_stream)
                     if err:
                         raise RuntimeError(f"cudaMemcpyAsync D2H failed ({err})")
+                    msg = [slab.path, slab.nbytes, None, _VERIFY, d.tobytes(), offs.tobytes(), n.tobytes()]
+                    piece = list(zip(s.tolist(), d.tolist(), n.tolist(), offs.tolist())) if _VERIFY else None
+                    self.stats["packed"] = self.stats.get("packed", 0) + 1
+                    if self.stats["packed"] in (1, 100, 1000, 10000):
+                        logger.warning("hoststage: %d pieces sent packed", self.stats["packed"])
+                else:
+                    for src, _, n, off in piece:
+                        err = self.cudart.cudaMemcpyAsync(slab.ptr + off, src, n, _DEFAULT, stream.cuda_stream)
+                        if err:
+                            raise RuntimeError(f"cudaMemcpyAsync D2H failed ({err})")
+                    msg = [slab.path, slab.nbytes, [(off, dst, n) for _, dst, n, off in piece], _VERIFY]
                 stream.synchronize()
-                if pending is not None:
-                    self._wait_ack(sock)
-                sock.send(msgpack.packb([slab.path, slab.nbytes, [(off, dst, n) for _, dst, n, off in piece]]))
-                pending = slab
-            if pending is not None:
-                self._wait_ack(sock)
+                if inflight:
+                    self._wait_ack(sock, pending if _VERIFY else None)
+                sock.send(msgpack.packb(msg))
+                inflight, pending = True, piece
+            if inflight:
+                self._wait_ack(sock, pending if _VERIFY else None)
         except Exception:
             # The REQ socket may be mid-exchange; drop it so the next call reconnects.
             self._tls.socks.pop(session_id, None).close()
@@ -278,12 +430,23 @@ class HostStagedTransferEngine(KVTransferEngine):
         finally:
             self._give_pair(pair)
 
-    @staticmethod
-    def _wait_ack(sock, timeout_ms: int = 30000):
+    def _wait_ack(self, sock, piece=None, timeout_ms: int = 30000):
         if not sock.poll(timeout_ms):
             raise TimeoutError("no ack from receiver")
         ok = sock.recv()
-        if ok != b"ok":
+        if ok.startswith(b"ok:") and piece is not None:
+            # SGLANG_HOSTSTAGE_VERIFY: the receiver read its destinations back
+            # after the copy; compare with the source bytes read here.
+            mine = _crc_regions(self.cudart, [(src, n) for src, _, n, _ in piece])
+            self.stats["verified"] = self.stats.get("verified", 0) + 1
+            if int(ok[3:]) != mine:
+                self.stats["mismatch"] = self.stats.get("mismatch", 0) + 1
+                logger.error("hoststage verify: MISMATCH piece of %d blocks, %d bytes (total %d/%d)",
+                             len(piece), sum(p[2] for p in piece), self.stats["mismatch"], self.stats["verified"])
+            elif self.stats["verified"] % 20 == 0:
+                logger.warning("hoststage verify: %d pieces checked, %d mismatches",
+                               self.stats["verified"], self.stats.get("mismatch", 0))
+        elif not ok.startswith(b"ok"):
             raise RuntimeError(f"receiver error: {ok[:200]!r}")
 
     def send_probe(self, peer_session_id: str) -> int:
@@ -302,21 +465,45 @@ class HostStagedTransferEngine(KVTransferEngine):
         stream = torch.cuda.Stream()
         sock = self.ctx.socket(zmq.REP)
         sock.bind(f"tcp://*:{self.port}")
+        staging = None  # device buffer for packed pieces, allocated on first use
         self._ready.set()
         while True:
             msg = msgpack.unpackb(sock.recv())
             try:
+                reply = b"ok"
                 if msg[0] != "probe":
-                    path, nbytes, items = msg
+                    path, nbytes, items = msg[:3]
+                    verify = len(msg) > 3 and msg[3]
                     slab = self._peer_slabs.get(path)
                     if slab is None:
                         slab = self._peer_slabs[path] = _Slab(path, nbytes, create=False)
-                    for off, dst, n in items:
-                        err = self.cudart.cudaMemcpyAsync(dst, slab.ptr + off, n, _DEFAULT, stream.cuda_stream)
-                        if err:
-                            raise RuntimeError(f"cudaMemcpyAsync H2D failed ({err})")
+                    scattered = False
+                    if items is None:  # packed: one H2D, then a GPU scatter
+                        import numpy as np
+
+                        d, offs, n = (np.frombuffer(b, dtype=np.int64) for b in msg[4:7])
+                        if self._ranges.all_device(d, n):
+                            if staging is None or staging.numel() < nbytes:
+                                staging = torch.empty(nbytes, dtype=torch.uint8, device=f"cuda:{self.gpu_id}")
+                            total = int(offs[-1] + n[-1])
+                            err = self.cudart.cudaMemcpyAsync(staging.data_ptr(), slab.ptr, total, _DEFAULT,
+                                                              stream.cuda_stream)
+                            if err:
+                                raise RuntimeError(f"cudaMemcpyAsync H2D failed ({err})")
+                            with torch.cuda.stream(stream):
+                                _launch_copy(offs + staging.data_ptr(), d, n, staging.device, stream)
+                            scattered = True
+                        # else destinations not known to be device memory: per block below
+                        items = list(zip(offs.tolist(), d.tolist(), n.tolist())) if (verify or not scattered) else []
+                    if not scattered:
+                        for off, dst, n in items:
+                            err = self.cudart.cudaMemcpyAsync(dst, slab.ptr + off, n, _DEFAULT, stream.cuda_stream)
+                            if err:
+                                raise RuntimeError(f"cudaMemcpyAsync H2D failed ({err})")
                     stream.synchronize()
-                sock.send(b"ok")
+                    if verify:
+                        reply = b"ok:%d" % _crc_regions(self.cudart, [(dst, n) for _, dst, n in items])
+                sock.send(reply)
             except Exception as e:
                 logger.error("hoststage receive failed: %s", e)
                 sock.send(repr(e).encode())

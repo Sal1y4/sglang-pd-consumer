@@ -81,7 +81,9 @@ if want p1 && [ $NG -ge 2 ]; then
            "fn_nixl_default_ucx:BACKEND=nixl LABEL=nixl_default_ucx" \
            "fn_hs_overlap:BACKEND=mooncake LABEL=hs_overlap $HS" \
            "fn_hs_nooverlap:BACKEND=mooncake LABEL=hs_nooverlap $HS D_ARGS=--disable-overlap-schedule"; do
-    tag=${v%%:*}; done_or_run $tag $FN ${v#*:} bash pd_bench/check_pd_function.sh
+    tag=${v%%:*}
+    [ -n "${NO_NIXL:-}" ] && [ "$tag" = fn_nixl_default_ucx ] && continue  # its UCX init hangs on rented boxes
+    done_or_run $tag $FN ${v#*:} bash pd_bench/check_pd_function.sh
   done
   grep -h . $R/function/default/*/compare_*.txt | tee -a $R/run_all.log
 fi
@@ -115,6 +117,7 @@ fi
 # ---- capacity: request rates are fractions of what one GPU sustains ------------------
 # (depends on card and model, so measured instead of guessed): all prompts at
 # once on one plain server; req/s at saturation = C. Rates: 0.4C 0.7C 0.9C per GPU.
+[ -n "${CAP:-}" ] && echo "$CAP" > $R/capacity.txt   # reuse a capacity measured before
 if [ ! -s $R/capacity.txt ]; then
   done_or_run cap1 bash -c "GPUS=0 RATES=inf SEEDS=1 NUM_PROMPTS=80 bash pd_bench/run_colocated.sh"
   $PY -c "import json,sys; print(round(json.loads(open(sys.argv[1]).readlines()[-1])['request_throughput'], 2))" \
@@ -195,6 +198,28 @@ if want p7 && [ $NG -ge 2 ]; then
     bash -c "RATES='$(rates 1)' EXTRA_ARGS='$F8' P_MEMFRAC=0.85 D_MEMFRAC=0.85 P_GPUS=0 D_GPUS=1 bash pd_bench/run_pd.sh"
 fi
 
+# ---- p8: packed copies for a fragmented KV pool, on and off on the same box ----------
+# Only the two PD setups that matter (1P1D, 2P2D) plus their colocated
+# references, so a pack-only rental is short:
+#   CAP=1.67 STEPS="p0 p1 p8" bash pd_bench/rental/run_all.sh
+if want p8 && [ $NG -ge 2 ]; then
+  R2="RATES='$(rates 2)'"
+  done_or_run p8_c2_default bash -c "$R2 GPUS='0 1' bash pd_bench/run_colocated.sh"
+  for pk in 0 auto; do
+    done_or_run p8_pd11_hs_pack$pk D_ARGS="$PD_D_ARGS" $HS SGLANG_HOSTSTAGE_PACK=$pk \
+      bash -c "$R2 P_GPUS=0 D_GPUS=1 bash pd_bench/run_pd.sh"
+  done
+  if [ $NG -ge 4 ]; then
+    R4="RATES='$(rates 4)'"
+    done_or_run p8_x4_coloc_mixed512 bash -c "$R4 GPUS='0 1 2 3' CHUNK=512 EXTRA_ARGS=--enable-mixed-chunk bash pd_bench/run_colocated.sh"
+    for pk in 0 auto; do
+      done_or_run p8_x4_pd2p2d_pack$pk D_ARGS="$PD_D_ARGS" $HS SGLANG_HOSTSTAGE_PACK=$pk \
+        bash -c "$R4 P_GPUS='0 1' D_GPUS='2 3' bash pd_bench/run_pd.sh"
+    done
+  fi
+  $PY pd_bench/slo_sweep.py $R > $R/slo_sweep.txt 2>&1 || true
+fi
+
 # ---- report --------------------------------------------------------------------------
 section() {  # TITLE GLOB...
   local title=$1; shift
@@ -215,6 +240,7 @@ section() {  # TITLE GLOB...
   section "Multi-turn shared prefix: decode radix cache" 'g2_*'
   echo "## FP8 KV (Qwen3-8B): extra TTFT over colocated, ms"; echo '```'; cat $R/e7_summary.txt 2>/dev/null; echo '```'
   section "FP8 KV under load (Qwen3-8B, 2 GPUs)" 'c2_8b_*' 'pd11_8b_*'
+  section "Packed KV copies on a fragmented pool (p8)" 'p8_*'
   echo "## KV transfer timing from the connector (see transfer_stats.py)"; echo '```'
   $PY pd_bench/transfer_stats.py $R/xfer 2>&1 | tail -40; echo '```'
 } > $R/REPORT.md

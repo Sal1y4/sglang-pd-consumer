@@ -1,0 +1,2985 @@
+From 2d20821d5f8eef1616fa628ef7f4476d6ef93514 Mon Sep 17 00:00:00 2001
+From: Sal1y4 <233407080+Sal1y4@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 20:09:14 +0900
+Subject: [PATCH 1/3] [Feat][PD][Mooncake] Add tv2 dual (device + host) KV
+ destination support and fix host abort drain leaks
+
+---
+ .../sglang/srt/disaggregation/common/conn.py  |  41 +-
+ python/sglang/srt/disaggregation/decode.py    |   3 +-
+ .../srt/disaggregation/mooncake/buffers.py    |  11 +
+ .../srt/disaggregation/mooncake/conn.py       | 133 +++++-
+ .../srt/disaggregation/mooncake/peer_info.py  |   4 +
+ .../srt/disaggregation/mooncake/wire/v2.py    | 242 +++++++++++
+ .../test_mooncake_host_destination.py         | 383 ++++++++++++++++++
+ 7 files changed, 796 insertions(+), 21 deletions(-)
+ create mode 100644 python/sglang/srt/disaggregation/mooncake/wire/v2.py
+ create mode 100644 test/registered/unit/disaggregation/test_mooncake_host_destination.py
+
+diff --git a/python/sglang/srt/disaggregation/common/conn.py b/python/sglang/srt/disaggregation/common/conn.py
+index cd3572ce5f..e0fa23e4f8 100644
+--- a/python/sglang/srt/disaggregation/common/conn.py
++++ b/python/sglang/srt/disaggregation/common/conn.py
+@@ -3521,6 +3521,9 @@ class CommonKVReceiver(BaseKVReceiver):
+         self._prefill_wait_start: Optional[float] = None
+         self.abort_notified: bool = False
+         self._abort_generation: Optional[int] = None
++        self._destination: KVTransferDestination = KVTransferDestination.DEVICE
++        self._metadata_publish_attempted: bool = False
++        self._metadata_published_peers: int = 0
+         self._connection_pool_entries: Dict[str, List[Dict]] = {}
+         self._owns_bootstrap_room = not (
+             mgr.defer_decode_allocation and bootstrap_room in mgr.request_status
+@@ -3921,8 +3924,10 @@ class CommonKVReceiver(BaseKVReceiver):
+             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+             return
+         if destination != KVTransferDestination.DEVICE:
+-            raise NotImplementedError("Host KV destinations are not supported")
++            if not self.supports_host_destination:
++                raise NotImplementedError("Host KV destinations are not supported")
+ 
++        self._destination = destination
+         self.chunk_staging_infos = []
+         if (
+             self.kv_mgr.enable_staging
+@@ -3932,7 +3937,13 @@ class CommonKVReceiver(BaseKVReceiver):
+                 self.bootstrap_room, self.bootstrap_infos, self
+             )
+ 
++        extra_fields = (
++            {"destination": destination}
++            if destination != KVTransferDestination.DEVICE
++            else {}
++        )
+         for bootstrap_info in self.bootstrap_infos:
++            self._metadata_publish_attempted = True
+             message = self.kv_mgr.build_transfer_frames(
+                 version=self.wire_version,
+                 bootstrap_room=self.bootstrap_room,
+@@ -3943,6 +3954,7 @@ class CommonKVReceiver(BaseKVReceiver):
+                 decode_prefix_len=decode_prefix_len,
+                 is_dummy=bootstrap_info["is_dummy"],
+                 device_kv_indices=device_kv_indices,
++                **extra_fields,
+             )
+             if not self._send_bootstrap_message(
+                 bootstrap_info=bootstrap_info,
+@@ -3951,6 +3963,7 @@ class CommonKVReceiver(BaseKVReceiver):
+             ):
+                 self.invalidate_cached_bootstrap_infos()
+                 return
++            self._metadata_published_peers += 1
+ 
+         self.init_time = time.time()
+ 
+@@ -4024,6 +4037,22 @@ class CommonKVReceiver(BaseKVReceiver):
+             is_from_another_rank=failure_reason is None,
+         )
+ 
++    def is_abort_release_safe(self) -> bool:
++        if self._destination != KVTransferDestination.HOST:
++            return super().is_abort_release_safe()
++        if not self._metadata_publish_attempted or self._metadata_published_peers == 0:
++            return True
++        if (
++            self.conclude_state == KVPoll.Success
++            or self.kv_mgr.request_status.get(self.bootstrap_room) == KVPoll.Success
++        ):
++            return True
++        if not self.kv_mgr.enable_deferred_decode_kv_release:
++            return True
++        return self.kv_mgr.is_abort_release_safe(
++            self.bootstrap_room, self._metadata_published_peers
++        )
++
+     def abort(self):
+         if not self._owns_bootstrap_room:
+             self.conclude_state = KVPoll.Failed
+@@ -4032,7 +4061,15 @@ class CommonKVReceiver(BaseKVReceiver):
+             self.kv_mgr.record_failure(self.bootstrap_room, "Aborted by AbortReq.")
+             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+             self.conclude_state = KVPoll.Failed
+-        self.ensure_abort_notified()
++        # Host destinations have no release deadline: even a partial publish
++        # (init_time still None) must arm a generation before sending ABORT so
++        # prefill replies with AbortAck and host rows do not leak permanently.
++        force_arm = (
++            self._destination == KVTransferDestination.HOST
++            and self._metadata_publish_attempted
++            and self._metadata_published_peers > 0
++        )
++        self.ensure_abort_notified(force_arm=force_arm)
+ 
+     def ensure_abort_notified(self, *, force_arm: bool = False) -> None:
+         """Notify the prefill ranks (and arm drain-ack accounting) exactly once.
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+index d2d144e9d1..9b59fac2f2 100644
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -4123,8 +4123,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+         self.request_retirer.release(decode_req.req, checkpoint=False)
+         self.metadata_buffers.clear_slot(idx)
+         self.req_to_metadata_buffer_idx_allocator.free(idx)
+-        if not self._is_host_destination(decode_req):
+-            decode_req.kv_receiver.kv_mgr.clear_deferred_abort_state(room)
++        decode_req.kv_receiver.kv_mgr.clear_deferred_abort_state(room)
+         decode_req.kv_receiver.clear()
+         decode_req.kv_receiver = None
+ 
+diff --git a/python/sglang/srt/disaggregation/mooncake/buffers.py b/python/sglang/srt/disaggregation/mooncake/buffers.py
+index f10c734e8c..3041f3b46a 100644
+--- a/python/sglang/srt/disaggregation/mooncake/buffers.py
++++ b/python/sglang/srt/disaggregation/mooncake/buffers.py
+@@ -18,6 +18,7 @@ class BufferKind(enum.IntEnum):
+     STATE = 2
+     # Staging rings and DCP pack buffers registered through register_fn.
+     STAGING = 3
++    HOST_KV = 4
+ 
+ 
+ class MooncakeBufferKey(BufferKey):
+@@ -50,6 +51,8 @@ class BufferKeys(msgspec.Struct, frozen=True):
+     aux: Tuple[MooncakeBufferKey, ...]
+     # One tuple per state type, parallel to kv_args.state_types.
+     state: Tuple[Tuple[MooncakeBufferKey, ...], ...]
++    # Decode-side HiCache host KV buffers for host-destination PD receive.
++    host_kv: Tuple[MooncakeBufferKey, ...] = ()
+ 
+     @classmethod
+     def for_buffers(
+@@ -57,6 +60,7 @@ class BufferKeys(msgspec.Struct, frozen=True):
+         kv_data_ptrs: Sequence[int],
+         aux_data_ptrs: Sequence[int],
+         state_data_ptrs: Sequence[Sequence[int]],
++        host_kv_data_ptrs: Sequence[int] = (),
+     ) -> BufferKeys:
+         return cls(
+             kv=tuple(
+@@ -71,6 +75,10 @@ class BufferKeys(msgspec.Struct, frozen=True):
+                 )
+                 for i, ptrs in enumerate(state_data_ptrs)
+             ),
++            host_kv=tuple(
++                MooncakeBufferKey(BufferKind.HOST_KV, i)
++                for i in range(len(host_kv_data_ptrs))
++            ),
+         )
+ 
+     def pair(
+@@ -78,12 +86,15 @@ class BufferKeys(msgspec.Struct, frozen=True):
+         kv_data_ptrs: Sequence[int],
+         aux_data_ptrs: Sequence[int],
+         state_data_ptrs: Sequence[Sequence[int]],
++        host_kv_data_ptrs: Sequence[int] = (),
+     ) -> List[Tuple[MooncakeBufferKey, int]]:
+         """(key, value) for every buffer, given values in the same layout."""
+         pairs = list(zip(self.kv, kv_data_ptrs))
+         pairs += zip(self.aux, aux_data_ptrs)
+         for keys, values in zip(self.state, state_data_ptrs):
+             pairs += zip(keys, values)
++        if self.host_kv and host_kv_data_ptrs:
++            pairs += zip(self.host_kv, host_kv_data_ptrs)
+         return pairs
+ 
+ 
+diff --git a/python/sglang/srt/disaggregation/mooncake/conn.py b/python/sglang/srt/disaggregation/mooncake/conn.py
+index 7948c6eb55..227f1bc2fe 100644
+--- a/python/sglang/srt/disaggregation/mooncake/conn.py
++++ b/python/sglang/srt/disaggregation/mooncake/conn.py
+@@ -15,7 +15,12 @@ import numpy.typing as npt
+ import torch
+ from prometheus_client import Counter
+ 
+-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
++from sglang.srt.disaggregation.base.conn import (
++    KVArgs,
++    KVPoll,
++    KVTransferDestination,
++    StateType,
++)
+ from sglang.srt.disaggregation.common import legacy
+ from sglang.srt.disaggregation.common import v1 as common_v1
+ from sglang.srt.disaggregation.common.conn import (
+@@ -99,6 +104,7 @@ from sglang.srt.disaggregation.mooncake.utils import (
+ )
+ from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
+ from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
++from sglang.srt.disaggregation.mooncake.wire import v2 as mooncake_v2
+ from sglang.srt.disaggregation.mooncake.wire.legacy import (
+     AuxData,
+     DecodeInbound,
+@@ -282,8 +288,8 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
+ 
+ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+     sender_trace_module = "mooncake"
+-    supported_versions = {0: (0, 0), 1: (1, 1)}
+-    wire_bodies = mooncake_v1.BODIES
++    supported_versions = {0: (0, 0), 1: (1, 2)}
++    wire_bodies = {**mooncake_v1.BODIES, **mooncake_v2.BODIES}
+ 
+     # Implements teardown() below, so runtime PD role switching is supported.
+     supports_role_switch = True
+@@ -313,6 +319,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+             self.kv_args.kv_data_ptrs or [],
+             self.kv_args.aux_data_ptrs or [],
+             self.kv_args.state_data_ptrs or [],
++            host_kv_data_ptrs=getattr(self.kv_args, "host_kv_data_ptrs", None) or [],
+         )
+         # Prefill only: decode peers by mooncake session id.
+         self._peers: Dict[str, PeerBuffers] = {}
+@@ -457,19 +464,33 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+     def init_engine(self):
+         self.engine = get_mooncake_transfer_engine()
+ 
++    @property
++    def supports_host_destination(self) -> bool:
++        return (
++            bool(getattr(self.kv_args, "host_kv_data_ptrs", None))
++            and not getattr(self, "enable_staging", False)
++            and getattr(self, "dcp_size", 1) == 1
++            and not self.is_mla_backend
++            and not self.is_hybrid_mla_backend
++        )
++
+     def _kv_args_registrations(self) -> List[Registration]:
+-        """KV, aux and state buffers; the transport dedups regions the unified
+-        pool reports as both KV and mamba state."""
++        """KV, aux, state, and optional decode host KV buffers; the transport
++        dedups regions the unified pool reports as both KV and mamba state."""
++        host_ptrs = getattr(self.kv_args, "host_kv_data_ptrs", None) or []
++        host_lens = getattr(self.kv_args, "host_kv_data_lens", None) or []
+         keyed_ptrs = self._local_keys.pair(
+             self.kv_args.kv_data_ptrs or [],
+             self.kv_args.aux_data_ptrs or [],
+             self.kv_args.state_data_ptrs or [],
++            host_kv_data_ptrs=host_ptrs,
+         )
+         lens = dict(
+             self._local_keys.pair(
+                 self.kv_args.kv_data_lens or [],
+                 self.kv_args.aux_data_lens or [],
+                 self.kv_args.state_data_lens or [],
++                host_kv_data_ptrs=host_lens,
+             )
+         )
+         return [
+@@ -477,7 +498,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                 key=key,
+                 ptr=ptr,
+                 length=lens[key],
+-                device=-1 if key.kind == BufferKind.AUX else self.kv_args.gpu_id,
++                device=(
++                    -1
++                    if key.kind in (BufferKind.AUX, BufferKind.HOST_KV)
++                    else self.kv_args.gpu_id
++                ),
+             )
+             for key, ptr in keyed_ptrs
+         ]
+@@ -1117,6 +1142,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+             decode_kv_args.dst_kv_ptrs,
+             decode_kv_args.dst_aux_ptrs,
+             decode_kv_args.dst_state_data_ptrs,
++            getattr(decode_kv_args, "dst_host_kv_ptrs", None) or (),
+         )
+         keys = BufferKeys.for_buffers(*ptrs)
+         bases = dict(keys.pair(*ptrs))
+@@ -1703,6 +1729,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         dst_attn_tp_size: Optional[int] = None,
+         dst_num_draft_entries: Optional[int] = None,
+         dst_kv_item_lens: Optional[List[int]] = None,
++        destination: KVTransferDestination = KVTransferDestination.DEVICE,
+     ):
+         self._validate_envelope_kv_layout(
+             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
+@@ -1735,6 +1762,21 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                     )
+                 host_backed_kv_count = len(dst_kv_ptrs) - num_draft_entries
+             dst_device_entries = set(range(host_backed_kv_count, len(dst_kv_ptrs)))
++        peer_keys = self._peers[mooncake_session_id].keys
++        if destination == KVTransferDestination.HOST:
++            dst_keys = peer_keys.host_kv
++            if not dst_keys:
++                raise ValueError(
++                    f"Peer {mooncake_session_id} has no registered host KV buffers "
++                    "for HOST transfer destination"
++                )
++        else:
++            dst_keys = peer_keys.kv
++            if not dst_keys:
++                raise ValueError(
++                    f"Peer {mooncake_session_id} has no registered device KV buffers "
++                    "for DEVICE transfer destination"
++                )
+         return self._send_kvcache_generic(
+             mooncake_session_id=mooncake_session_id,
+             item_lens=self.kv_args.kv_item_lens,
+@@ -1748,7 +1790,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+             dst_device_data_indices=dst_device_kv_indices,
+             dst_device_entries=dst_device_entries,
+             src_keys=self._local_keys.kv,
+-            dst_keys=self._peers[mooncake_session_id].keys.kv,
++            dst_keys=dst_keys,
+         )
+ 
+     def _dsa_index_k_dcp_copies(
+@@ -3742,17 +3784,34 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                             or self.attn_tp_size
+                             == target_rank_registration_info.dst_attn_tp_size
+                         ):
++                            req_dest = getattr(
++                                req, "destination", KVTransferDestination.DEVICE
++                            )
++                            is_host_dest = req_dest == KVTransferDestination.HOST
++                            dst_ptrs = (
++                                target_rank_registration_info.dst_host_kv_ptrs
++                                if is_host_dest
++                                else target_rank_registration_info.dst_kv_ptrs
++                            )
+                             extra_kwargs = (
+                                 {
+-                                    "dst_kv_item_lens": target_rank_registration_info.dst_kv_item_lens
++                                    "dst_kv_item_lens": (
++                                        target_rank_registration_info.dst_host_kv_item_lens
++                                        if is_host_dest
++                                        else target_rank_registration_info.dst_kv_item_lens
++                                    )
+                                 }
+-                                if target_rank_registration_info.has_elided_dst_kv
++                                if (
++                                    is_host_dest
++                                    and target_rank_registration_info.dst_host_kv_item_lens
++                                )
++                                or target_rank_registration_info.has_elided_dst_kv
+                                 else {}
+                             )
+                             ret = self.send_kvcache(
+                                 req.mooncake_session_id,
+                                 kv_chunk.prefill_kv_indices,
+-                                target_rank_registration_info.dst_kv_ptrs,
++                                dst_ptrs,
+                                 chunked_dst_kv_indice,
+                                 executor,
+                                 dst_layer_ids=target_rank_registration_info.dst_kv_layer_ids,
+@@ -3760,6 +3819,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                                 dst_kv_item_len=target_rank_registration_info.dst_kv_item_len,
+                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
+                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
++                                destination=req_dest,
+                                 **extra_kwargs,
+                             )
+                         elif self.kv_args.main_kv_page_row:
+@@ -4108,7 +4168,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+         it; a decode rank's address stands in for its legacy session key."""
+         body = inbound.body
+         if isinstance(body, WireRegister):
+-            info = mooncake_v1.parse_register(inbound)
++            info = (
++                mooncake_v2.parse_register(inbound)
++                if isinstance(body, mooncake_v2.WireRegisterV2)
++                else mooncake_v1.parse_register(inbound)
++            )
+             self._peer_sessions[(body.host, body.port)] = info.mooncake_session_id
+             return info
+         if isinstance(body, (WireTransfer, WireWatermark, WireStagingRsp)):
+@@ -4117,7 +4181,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                 self.drop_from_unregistered(body)
+                 return None
+             if isinstance(body, WireTransfer):
+-                return mooncake_v1.parse_transfer(inbound, session_id=session_id)
++                return (
++                    mooncake_v2.parse_transfer(inbound, session_id=session_id)
++                    if isinstance(body, mooncake_v2.WireTransferV2)
++                    else mooncake_v1.parse_transfer(inbound, session_id=session_id)
++                )
+             return common_v1.staging_to_prefill(body, peer_key=session_id)
+         return body
+ 
+@@ -4516,6 +4584,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+                 total_size=staging_total_size,
+                 slot_layer_ids=list(staging_slots.get("slot_layer_ids") or []),
+             ),
++            dst_host_kv_ptrs=list(getattr(self.kv_args, "host_kv_data_ptrs", None) or []),
++            dst_host_kv_item_lens=list(
++                getattr(self.kv_args, "host_kv_item_lens", None) or []
++            ),
+         )
+ 
+     def build_receiver_registration_message(self) -> List[bytes]:
+@@ -4524,19 +4596,35 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+         if version.header_ver == 0:
+             return self.build_receiver_registration_message()
+-        body, blobs = mooncake_v1.encode_register(self._registration())
++        encoder = (
++            mooncake_v2.encode_register
++            if version.transport_ver >= mooncake_v2.TRANSPORT_VER
++            else mooncake_v1.encode_register
++        )
++        body, blobs = encoder(self._registration())
+         return self.wire_codec.encode(body, version=version, blobs=blobs)
+ 
+     def build_transfer_frames(
+         self, *, version: WireVersion, bootstrap_room: int, **fields
+     ) -> List[bytes]:
+         if version.header_ver == 0:
++            fields.pop("destination", None)
+             return self.build_receiver_metadata_message(
+                 bootstrap_room=bootstrap_room, **fields
+             )
+-        body, blobs = common_v1.encode_transfer(
+-            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+-        )
++        if version.transport_ver >= mooncake_v2.TRANSPORT_VER:
++            body, blobs = mooncake_v2.encode_transfer(
++                room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
++            )
++        else:
++            dest = fields.pop("destination", KVTransferDestination.DEVICE)
++            if dest != KVTransferDestination.DEVICE:
++                raise ValueError(
++                    "HOST KV destination requires Mooncake wire transport_ver >= 2"
++                )
++            body, blobs = common_v1.encode_transfer(
++                room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
++            )
+         return self.wire_codec.encode(body, version=version, blobs=blobs)
+ 
+     def build_receiver_metadata_message(
+@@ -4588,7 +4676,18 @@ class MooncakeKVSender(CommonKVSender):
+ 
+ 
+ class MooncakeKVReceiver(CommonKVReceiver):
+-    pass
++    @property
++    def supports_host_destination(self) -> bool:
++        if not self.kv_mgr.supports_host_destination:
++            return False
++        # Require peer tv2 negotiation once prefill_info is known so older tv1
++        # prefill servers gracefully fall back to DEVICE destinations.
++        if getattr(self, "prefill_info", None) is not None:
++            return (
++                self.wire_version.header_ver >= 1
++                and self.wire_version.transport_ver >= mooncake_v2.TRANSPORT_VER
++            )
++        return True
+ 
+ 
+ class MooncakeKVBootstrapServer(CommonKVBootstrapServer):
+diff --git a/python/sglang/srt/disaggregation/mooncake/peer_info.py b/python/sglang/srt/disaggregation/mooncake/peer_info.py
+index c888421e5b..42f986a522 100644
+--- a/python/sglang/srt/disaggregation/mooncake/peer_info.py
++++ b/python/sglang/srt/disaggregation/mooncake/peer_info.py
+@@ -11,6 +11,7 @@ import msgspec
+ import numpy as np
+ import numpy.typing as npt
+ 
++from sglang.srt.disaggregation.base.conn import KVTransferDestination
+ from sglang.srt.disaggregation.common.staging_handler import (
+     StagingRegisterInfo,
+     StagingTransferInfo,
+@@ -29,6 +30,7 @@ class TransferInfo(msgspec.Struct):
+     is_dummy: bool
+     decode_prefix_len: Optional[int] = None
+     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
++    destination: KVTransferDestination = KVTransferDestination.DEVICE
+     # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
+     staging: Optional[StagingTransferInfo] = None
+ 
+@@ -66,6 +68,8 @@ class KVArgsRegisterInfo:
+     # Decode with a radix cache reuses draft KV beyond the sliding window;
+     # a decode that does not say otherwise gets every draft page.
+     dst_needs_full_draft_kv: bool = True
++    dst_host_kv_ptrs: List[int] = dataclasses.field(default_factory=list)
++    dst_host_kv_item_lens: List[int] = dataclasses.field(default_factory=list)
+     has_elided_dst_kv: bool = dataclasses.field(init=False, compare=False)
+ 
+     def __post_init__(self) -> None:
+diff --git a/python/sglang/srt/disaggregation/mooncake/wire/v2.py b/python/sglang/srt/disaggregation/mooncake/wire/v2.py
+new file mode 100644
+index 0000000000..0c2cf6e042
+--- /dev/null
++++ b/python/sglang/srt/disaggregation/mooncake/wire/v2.py
+@@ -0,0 +1,242 @@
++"""Mooncake's Transport Ver 2 (tv2): extends tv1 REGISTER and TRANSFER with
++optional decode host KV buffer export and per-request KVTransferDestination.
++
++tv1 stays frozen on the wire so older prefill/decode peers negotiate tv1
++automatically and fall back to DEVICE transfers without breaking framing.
++"""
++
++from __future__ import annotations
++
++from typing import List, Optional, Tuple
++
++import numpy as np
++import numpy.typing as npt
++
++from sglang.srt.disaggregation.base.conn import KVTransferDestination
++from sglang.srt.disaggregation.common import v1 as common_v1
++from sglang.srt.disaggregation.common.header import MsgType
++from sglang.srt.disaggregation.common.messages import (
++    Inbound,
++    WireAuxData,
++    WireError,
++    WireRegister,
++    WireTransfer,
++    int32_blob,
++)
++from sglang.srt.disaggregation.common.staging_handler import StagingRegisterInfo
++from sglang.srt.disaggregation.mooncake.peer_info import (
++    KVArgsRegisterInfo,
++    TransferInfo,
++)
++from sglang.srt.disaggregation.mooncake.wire.v1 import (
++    MooncakeExport,
++    decode_export,
++    encode_export,
++)
++
++TRANSPORT_VER = 2
++
++
++class WireRegisterV2(WireRegister):
++    """tv2 REGISTER body: appends decode host KV buffer metadata after tv1."""
++
++    num_host_kv_buffers: int = 0
++    host_kv_item_lens: List[int] = []
++
++
++class WireTransferV2(WireTransfer):
++    """tv2 TRANSFER body: appends per-request destination (0=DEVICE, 1=HOST)."""
++
++    destination: int = 0
++
++
++BODIES = {
++    **common_v1.shared_bodies(TRANSPORT_VER),
++    (MsgType.REGISTER, TRANSPORT_VER): WireRegisterV2,
++    (MsgType.TRANSFER, TRANSPORT_VER): WireTransferV2,
++    (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
++}
++
++
++# ======== REGISTER ========
++
++
++def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegisterV2, List[bytes]]:
++    """The decode rank's tv2 registration: device KV, aux, state, staging, and host KV."""
++    has_staging = info.staging_total_size > 0
++    bases = [*info.dst_kv_ptrs, *info.dst_aux_ptrs]
++    for ptrs in info.dst_state_data_ptrs:
++        bases.extend(ptrs)
++    if has_staging:
++        bases.append(info.staging_base_ptr)
++    if info.dst_host_kv_ptrs:
++        bases.extend(info.dst_host_kv_ptrs)
++    export = MooncakeExport(session_id=info.mooncake_session_id, bases=bases)
++    register = WireRegisterV2(
++        host=info.endpoint,
++        port=info.dst_port,
++        export=0,
++        tp_rank=info.dst_tp_rank,
++        attn_tp_size=info.dst_attn_tp_size,
++        kv_item_len=info.dst_kv_item_len,
++        num_kv_buffers=len(info.dst_kv_ptrs),
++        num_aux_buffers=len(info.dst_aux_ptrs),
++        num_state_buffers=[len(ptrs) for ptrs in info.dst_state_data_ptrs],
++        kv_item_lens=list(info.dst_kv_item_lens),
++        aux_item_lens=(
++            None if info.dst_aux_item_lens is None else list(info.dst_aux_item_lens)
++        ),
++        state_item_lens=[list(lens) for lens in info.dst_state_item_lens],
++        state_dim_per_tensor=[list(dims) for dims in info.dst_state_dim_per_tensor],
++        kv_layer_ids=list(info.dst_kv_layer_ids),
++        state_layer_ids=[list(ids) for ids in info.dst_state_layer_ids],
++        dcp_size=info.dst_dcp_size,
++        dcp_rank=info.dst_dcp_rank,
++        draft_rows_dcp_collapsed=info.dst_draft_rows_dcp_collapsed,
++        num_draft_entries=info.num_draft_entries,
++        needs_full_draft_kv=info.dst_needs_full_draft_kv,
++        staging_total_size=info.staging_total_size,
++        staging_slot_layer_ids=(
++            list(info.staging.slot_layer_ids) if info.staging is not None else []
++        ),
++        num_host_kv_buffers=len(info.dst_host_kv_ptrs),
++        host_kv_item_lens=list(info.dst_host_kv_item_lens),
++    )
++    return register, [encode_export(export)]
++
++
++def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
++    register: WireRegisterV2 = inbound.body
++    if register.num_host_kv_buffers < 0:
++        raise WireError(
++            f"REGISTER has negative num_host_kv_buffers: {register.num_host_kv_buffers}"
++        )
++    export = decode_export(inbound.blob(register.export))
++    n_host = register.num_host_kv_buffers
++    if n_host > len(export.bases):
++        raise WireError(
++            f"REGISTER exports {len(export.bases)} buffers, fewer than "
++            f"num_host_kv_buffers={n_host}"
++        )
++    core_bases = export.bases[: len(export.bases) - n_host]
++    host_kv_ptrs = list(export.bases[len(export.bases) - n_host :])
++    bases = common_v1.split_register_bases(register, core_bases)
++    staging = None
++    if register.staging_total_size > 0:
++        staging = StagingRegisterInfo(
++            base_ptr=bases.staging,
++            total_size=register.staging_total_size,
++            slot_layer_ids=list(register.staging_slot_layer_ids),
++        )
++    return KVArgsRegisterInfo(
++        endpoint=register.host,
++        dst_port=register.port,
++        mooncake_session_id=export.session_id,
++        dst_kv_ptrs=bases.kv,
++        dst_aux_ptrs=bases.aux,
++        dst_aux_item_lens=(
++            None if register.aux_item_lens is None else list(register.aux_item_lens)
++        ),
++        dst_state_data_ptrs=bases.state,
++        dst_tp_rank=register.tp_rank,
++        dst_attn_tp_size=register.attn_tp_size,
++        dst_kv_item_len=register.kv_item_len,
++        dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
++        dst_state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
++        dst_kv_layer_ids=list(register.kv_layer_ids),
++        dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
++        staging_base_ptr=bases.staging,
++        staging_total_size=register.staging_total_size,
++        dst_dcp_size=register.dcp_size,
++        dst_dcp_rank=register.dcp_rank,
++        dst_kv_item_lens=list(register.kv_item_lens),
++        dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
++        num_draft_entries=register.num_draft_entries,
++        dst_needs_full_draft_kv=register.needs_full_draft_kv,
++        staging=staging,
++        dst_host_kv_ptrs=host_kv_ptrs,
++        dst_host_kv_item_lens=list(register.host_kv_item_lens),
++    )
++
++
++# ======== TRANSFER ========
++
++
++def encode_transfer(
++    *,
++    room: int,
++    host: str,
++    port: int,
++    kv_indices: npt.NDArray[np.int32],
++    aux_index: Optional[int],
++    state_indices: Optional[List],
++    required_dst_info_num: int,
++    decode_prefix_len: Optional[int],
++    is_dummy: bool,
++    device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
++    destination: KVTransferDestination = KVTransferDestination.DEVICE,
++) -> Tuple[WireTransferV2, List[bytes]]:
++    prefix_len = decode_prefix_len or 0
++    dest_code = 1 if destination == KVTransferDestination.HOST else 0
++    if is_dummy:
++        return (
++            WireTransferV2(
++                room=room,
++                host=host,
++                port=port,
++                required_dst_info_num=required_dst_info_num,
++                is_dummy=True,
++                decode_prefix_len=prefix_len,
++                destination=dest_code,
++            ),
++            [],
++        )
++    blobs = [int32_blob(kv_indices)]
++    blobs.extend(
++        int32_blob([] if indices is None else indices)
++        for indices in state_indices or []
++    )
++    state_refs = list(range(1, len(blobs)))
++    device_ref = None
++    if device_kv_indices is not None:
++        device_ref = len(blobs)
++        blobs.append(int32_blob(device_kv_indices))
++    return (
++        WireTransferV2(
++            room=room,
++            host=host,
++            port=port,
++            required_dst_info_num=required_dst_info_num,
++            is_dummy=False,
++            kv_indices=0,
++            aux_index=aux_index,
++            state_indices=state_refs,
++            decode_prefix_len=prefix_len,
++            device_kv_indices=device_ref,
++            destination=dest_code,
++        ),
++        blobs,
++    )
++
++
++def parse_transfer(inbound: Inbound, *, session_id: str) -> TransferInfo:
++    transfer: WireTransferV2 = inbound.body
++    indices = common_v1.parse_transfer_indices(inbound)
++    return TransferInfo(
++        room=transfer.room,
++        endpoint=transfer.host,
++        dst_port=transfer.port,
++        mooncake_session_id=session_id,
++        dst_kv_indices=indices.kv,
++        dst_aux_index=indices.aux,
++        dst_state_indices=[state.tolist() for state in indices.state],
++        required_dst_info_num=transfer.required_dst_info_num,
++        is_dummy=transfer.is_dummy,
++        decode_prefix_len=transfer.decode_prefix_len,
++        dst_device_kv_indices=indices.device_kv,
++        destination=(
++            KVTransferDestination.HOST
++            if transfer.destination == 1
++            else KVTransferDestination.DEVICE
++        ),
++    )
+diff --git a/test/registered/unit/disaggregation/test_mooncake_host_destination.py b/test/registered/unit/disaggregation/test_mooncake_host_destination.py
+new file mode 100644
+index 0000000000..eb733c2b0f
+--- /dev/null
++++ b/test/registered/unit/disaggregation/test_mooncake_host_destination.py
+@@ -0,0 +1,383 @@
++"""Unit tests for Mooncake dual (device + host) KV destinations and host abort drain."""
++
++from __future__ import annotations
++
++import threading
++import unittest
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import numpy as np
++
++from sglang.srt.disaggregation.base.conn import (
++    KVPoll,
++    KVTransferDestination,
++)
++from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVReceiver
++from sglang.srt.disaggregation.common.header import (
++    TransportId,
++    WireCodec,
++    WireVersion,
++)
++from sglang.srt.disaggregation.common.messages import AbortAck
++from sglang.srt.disaggregation.mode import DisaggregationMode
++from sglang.srt.disaggregation.mooncake.buffers import BufferKind, BufferKeys
++from sglang.srt.disaggregation.mooncake.conn import (
++    MooncakeKVManager,
++    MooncakeKVReceiver,
++)
++from sglang.srt.disaggregation.mooncake.peer_info import KVArgsRegisterInfo
++from sglang.srt.disaggregation.mooncake.wire import v2 as mooncake_v2
++from sglang.srt.runtime_context import get_context
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=4, suite="base-a-test-cpu")
++
++
++def _make_reg_info(
++    *,
++    dst_kv_ptrs=None,
++    dst_host_kv_ptrs=None,
++    dst_host_kv_item_lens=None,
++) -> KVArgsRegisterInfo:
++    kv_ptrs = [0x1000_0000, 0x2000_0000] if dst_kv_ptrs is None else list(dst_kv_ptrs)
++    host_ptrs = (
++        [0x8000_0000, 0x9000_0000]
++        if dst_host_kv_ptrs is None
++        else list(dst_host_kv_ptrs)
++    )
++    host_lens = (
++        [64, 64]
++        if dst_host_kv_item_lens is None and host_ptrs
++        else list(dst_host_kv_item_lens or [])
++    )
++    return KVArgsRegisterInfo(
++        endpoint="127.0.0.1",
++        dst_port=20001,
++        mooncake_session_id="decode-0:15000",
++        dst_kv_ptrs=kv_ptrs,
++        dst_aux_ptrs=[0x3000_0000],
++        dst_state_data_ptrs=[],
++        dst_tp_rank=0,
++        dst_attn_tp_size=1,
++        dst_kv_item_len=64,
++        dst_kv_item_lens=[64] * len(kv_ptrs),
++        dst_state_item_lens=[],
++        dst_state_dim_per_tensor=[],
++        dst_kv_layer_ids=[],
++        dst_state_layer_ids=[],
++        dst_host_kv_ptrs=host_ptrs,
++        dst_host_kv_item_lens=host_lens,
++    )
++
++
++class TestMooncakeHostDestination(CustomTestCase):
++    def test_kv_args_registrations_includes_host_kv_buffers(self):
++        mgr = object.__new__(MooncakeKVManager)
++        mgr.kv_args = SimpleNamespace(
++            kv_data_ptrs=[0x1000, 0x2000],
++            kv_data_lens=[4096, 4096],
++            aux_data_ptrs=[0x3000],
++            aux_data_lens=[512],
++            state_data_ptrs=[],
++            state_data_lens=[],
++            host_kv_data_ptrs=[0x8000, 0x9000],
++            host_kv_data_lens=[8192, 8192],
++            gpu_id=0,
++        )
++        mgr._local_keys = BufferKeys.for_buffers(
++            mgr.kv_args.kv_data_ptrs,
++            mgr.kv_args.aux_data_ptrs,
++            mgr.kv_args.state_data_ptrs,
++            host_kv_data_ptrs=mgr.kv_args.host_kv_data_ptrs,
++        )
++        regs = mgr._kv_args_registrations()
++        by_kind = {}
++        for r in regs:
++            by_kind.setdefault(r.key.kind, []).append(r)
++
++        self.assertEqual([r.ptr for r in by_kind[BufferKind.KV]], [0x1000, 0x2000])
++        self.assertEqual([r.device for r in by_kind[BufferKind.KV]], [0, 0])
++        self.assertEqual([r.ptr for r in by_kind[BufferKind.HOST_KV]], [0x8000, 0x9000])
++        self.assertEqual([r.length for r in by_kind[BufferKind.HOST_KV]], [8192, 8192])
++        self.assertEqual([r.device for r in by_kind[BufferKind.HOST_KV]], [-1, -1])
++
++    def test_wire_v2_roundtrip_host_registration_and_destination(self):
++        info = _make_reg_info()
++        codec = WireCodec(
++            transport=TransportId.MOONCAKE,
++            versions=MooncakeKVManager.supported_versions,
++            bodies=MooncakeKVManager.wire_bodies,
++        )
++        ver = WireVersion(header_ver=1, transport_ver=mooncake_v2.TRANSPORT_VER)
++
++        # tv2 REGISTER roundtrip
++        body, blobs = mooncake_v2.encode_register(info)
++        frames = codec.encode(body, version=ver, blobs=blobs)
++        parsed = mooncake_v2.parse_register(codec.decode(frames))
++        self.assertEqual(parsed.dst_kv_ptrs, info.dst_kv_ptrs)
++        self.assertEqual(parsed.dst_host_kv_ptrs, info.dst_host_kv_ptrs)
++        self.assertEqual(parsed.dst_host_kv_item_lens, info.dst_host_kv_item_lens)
++
++        # tv2 TRANSFER roundtrip for both DEVICE and HOST
++        for dest in (KVTransferDestination.DEVICE, KVTransferDestination.HOST):
++            t_body, t_blobs = mooncake_v2.encode_transfer(
++                room=42,
++                host="127.0.0.1",
++                port=20001,
++                kv_indices=np.array([1, 2, 3], dtype=np.int32),
++                aux_index=0,
++                state_indices=[],
++                required_dst_info_num=1,
++                decode_prefix_len=0,
++                is_dummy=False,
++                destination=dest,
++            )
++            t_frames = codec.encode(t_body, version=ver, blobs=t_blobs)
++            t_parsed = mooncake_v2.parse_transfer(
++                codec.decode(t_frames), session_id="decode-0:15000"
++            )
++            self.assertEqual(t_parsed.destination, dest)
++
++    def test_peer_capability_falls_back_on_tv1_prefill(self):
++        peers = [{"rank_ip": "127.0.0.1", "rank_port": 30001, "is_dummy": False}]
++        _, rec = self._make_decode_receiver(bootstrap_infos=peers)
++        # tv2 peer -> supports_host_destination True
++        rec.prefill_info = SimpleNamespace(header_ver=1, transport_ver=2)
++        self.assertTrue(rec.supports_host_destination)
++        # older tv1 peer -> supports_host_destination False (safe DEVICE fallback)
++        rec.prefill_info = SimpleNamespace(header_ver=1, transport_ver=1)
++        self.assertFalse(rec.supports_host_destination)
++
++    def _make_prefill_manager(self, peer_info: KVArgsRegisterInfo):
++        mgr = object.__new__(MooncakeKVManager)
++        mgr.disaggregation_mode = DisaggregationMode.PREFILL
++        mgr.is_mla_backend = False
++        mgr.is_hybrid_mla_backend = False
++        mgr.attn_tp_size = 1
++        mgr.attn_tp_rank = 0
++        mgr.pp_size = 1
++        mgr.pp_rank = 0
++        mgr.enable_trace = False
++        mgr.enable_custom_mem_pool = False
++        mgr.max_transfer_batch_indices = 0
++        mgr.state_strides_validated = set()
++        mgr.kv_args = SimpleNamespace(
++            kv_data_ptrs=[0x5000_0000, 0x6000_0000],
++            kv_data_lens=[4096, 4096],
++            kv_item_lens=[64, 64],
++            kv_layer_ids=[],
++            aux_data_ptrs=[0x7000_0000],
++            aux_data_lens=[512],
++            state_data_ptrs=[],
++            state_data_lens=[],
++            host_kv_data_ptrs=None,
++            host_kv_data_lens=None,
++            gpu_id=0,
++            page_size=1,
++            mla_compression_ratios=None,
++            num_draft_entries=0,
++            prefill_start_layer=0,
++            prefill_end_layer=None,
++        )
++        mgr.engine = MagicMock()
++        mgr.engine.batch_transfer_sync.return_value = 0
++        mgr.engine.get_session_id.return_value = "prefill-0:15000"
++        attach_mooncake_transport(mgr, mgr.engine, kv=mgr.kv_args.kv_data_ptrs)
++        mgr._peers[peer_info.mooncake_session_id] = mgr._import_peer(
++            peer_info.mooncake_session_id, peer_info
++        )
++        return mgr
++
++    def test_destination_selects_base_ptr_and_rejects_mismatch(self):
++        peer = _make_reg_info()
++        mgr = self._make_prefill_manager(peer)
++        src_idx = np.array([2, 3], dtype=np.int32)
++        dst_idx = np.array([5, 6], dtype=np.int32)
++
++        with get_context().override_server_args(disaggregation_mode="prefill"):
++            # 1. HOST transfer writes exclusively into host base pointers.
++            ret = mgr.send_kvcache(
++                peer.mooncake_session_id,
++                src_idx,
++                peer.dst_host_kv_ptrs,
++                dst_idx,
++                executor=None,
++                destination=KVTransferDestination.HOST,
++                dst_kv_item_lens=peer.dst_host_kv_item_lens,
++            )
++            self.assertEqual(ret, 0)
++            self.assertEqual(mgr.engine.batch_transfer_sync.call_count, 1)
++            _, _, dst_addrs, lengths, _ = mgr.engine.batch_transfer_sync.call_args.args
++            self.assertEqual(
++                dst_addrs,
++                [0x8000_0000 + 5 * 64, 0x9000_0000 + 5 * 64],
++            )
++            self.assertEqual(lengths, [128, 128])
++
++            # 2. DEVICE transfer writes exclusively into device base pointers.
++            mgr.engine.batch_transfer_sync.reset_mock()
++            ret = mgr.send_kvcache(
++                peer.mooncake_session_id,
++                src_idx,
++                peer.dst_kv_ptrs,
++                dst_idx,
++                executor=None,
++                destination=KVTransferDestination.DEVICE,
++            )
++            self.assertEqual(ret, 0)
++            self.assertEqual(mgr.engine.batch_transfer_sync.call_count, 1)
++            _, _, dst_addrs, lengths, _ = mgr.engine.batch_transfer_sync.call_args.args
++            self.assertEqual(
++                dst_addrs,
++                [0x1000_0000 + 5 * 64, 0x2000_0000 + 5 * 64],
++            )
++            self.assertEqual(lengths, [128, 128])
++
++            # 3. Peer without host KV registration must reject HOST destination.
++            dev_only_peer = _make_reg_info(dst_host_kv_ptrs=[])
++            mgr_dev = self._make_prefill_manager(dev_only_peer)
++            with self.assertRaisesRegex(ValueError, "host KV"):
++                mgr_dev.send_kvcache(
++                    dev_only_peer.mooncake_session_id,
++                    src_idx,
++                    dev_only_peer.dst_host_kv_ptrs,
++                    dst_idx,
++                    executor=None,
++                    destination=KVTransferDestination.HOST,
++                )
++
++            # 4. Peer with only host KV registration must reject DEVICE destination.
++            host_only_peer = _make_reg_info(dst_kv_ptrs=[])
++            mgr_host = self._make_prefill_manager(host_only_peer)
++            with self.assertRaisesRegex(ValueError, "device KV"):
++                mgr_host.send_kvcache(
++                    host_only_peer.mooncake_session_id,
++                    src_idx,
++                    host_only_peer.dst_kv_ptrs,
++                    dst_idx,
++                    executor=None,
++                    destination=KVTransferDestination.DEVICE,
++                )
++
++    def _make_decode_receiver(self, *, bootstrap_infos):
++        mgr = object.__new__(MooncakeKVManager)
++        mgr.disaggregation_mode = DisaggregationMode.DECODE
++        mgr.kv_args = SimpleNamespace(
++            host_kv_data_ptrs=[0x8000, 0x9000],
++            host_kv_data_lens=[4096, 4096],
++            host_kv_item_lens=[64, 64],
++            kv_data_ptrs=[0x1000, 0x2000],
++        )
++        mgr.enable_staging = False
++        mgr.dcp_size = 1
++        mgr.is_mla_backend = False
++        mgr.is_hybrid_mla_backend = False
++        mgr.enable_deferred_decode_kv_release = True
++        mgr.defer_decode_allocation = False
++        mgr.local_ip = "127.0.0.1"
++        mgr.rank_port = 20001
++        mgr._status_lock = threading.Lock()
++        mgr.failure_lock = threading.Lock()
++        mgr.request_status = {77: KVPoll.WaitingForInput}
++        mgr.failure_records = {}
++        mgr._dropped_aux_rooms = set()
++        mgr.required_prefill_response_num_table = {77: len(bootstrap_infos)}
++        mgr.prefill_response_tracker = {77: set()}
++        mgr.addr_to_rooms_tracker = {"127.0.0.1:8998": {77}}
++        mgr._deferred_abort_ack_tracker = {}
++        mgr._deferred_abort_generation = 0
++        mgr.build_transfer_frames = MagicMock(return_value=[b"frame"])
++        mgr.update_status = lambda r, s: mgr.request_status.__setitem__(r, s)
++        mgr.record_failure = lambda r, reason: mgr.failure_records.__setitem__(r, reason)
++        mgr.register_deferred_abort_room = (
++            lambda r: CommonKVManager.register_deferred_abort_room(mgr, r)
++        )
++        mgr.note_abort_ack = (
++            lambda r, rank, gen: CommonKVManager.note_abort_ack(mgr, r, rank, gen)
++        )
++        mgr.on_abort_ack = lambda ack: CommonKVManager.on_abort_ack(mgr, ack)
++        mgr.is_abort_release_safe = (
++            lambda r, req: CommonKVManager.is_abort_release_safe(mgr, r, req)
++        )
++        mgr.clear_deferred_abort_state = (
++            lambda r: CommonKVManager.clear_deferred_abort_state(mgr, r)
++        )
++
++        rec = object.__new__(MooncakeKVReceiver)
++        rec.kv_mgr = mgr
++        rec.bootstrap_room = 77
++        rec.bootstrap_addr = "127.0.0.1:8998"
++        rec.bootstrap_infos = bootstrap_infos
++        rec.prefill_info = SimpleNamespace(header_ver=1, transport_ver=2)
++        rec.required_dst_info_num = len(bootstrap_infos)
++        rec.init_time = None
++        rec.conclude_state = None
++        rec.abort_notified = False
++        rec._abort_generation = None
++        rec._owns_bootstrap_room = True
++        rec._lifecycle_lock = threading.Lock()
++        rec._destination = KVTransferDestination.DEVICE
++        rec._metadata_publish_attempted = False
++        rec._metadata_published_peers = 0
++        rec.invalidate_cached_bootstrap_infos = MagicMock()
++        rec.encode_to_prefill = lambda msg: [b"abort"]
++        return mgr, rec
++
++    def test_host_abort_partial_publish_arms_and_drains_without_leak(self):
++        peers = [
++            {"rank_ip": "127.0.0.1", "rank_port": 30001, "is_dummy": False},
++            {"rank_ip": "127.0.0.1", "rank_port": 30002, "is_dummy": False},
++        ]
++        mgr, rec = self._make_decode_receiver(bootstrap_infos=peers)
++        # First peer succeeds, second peer fails -> partial publish (init_time stays None).
++        rec._send_bootstrap_message = MagicMock(side_effect=[True, False])
++        sent_aborts = []
++
++        def fake_connect(info):
++            sock = SimpleNamespace(
++                send_multipart=lambda frames, ip=info["rank_port"]: sent_aborts.append(
++                    (ip, rec._abort_generation)
++                )
++            )
++            return sock, threading.Lock()
++
++        rec._connect_to_bootstrap_server = fake_connect
++
++        rec.send_metadata(
++            np.array([0, 1], dtype=np.int32),
++            aux_index=0,
++            destination=KVTransferDestination.HOST,
++        )
++        self.assertIsNone(rec.init_time)
++        self.assertTrue(rec._metadata_publish_attempted)
++        self.assertEqual(rec._metadata_published_peers, 1)
++
++        # Calling abort() (as _abort_failed_transfer does) must arm a generation!
++        rec.abort()
++        self.assertIsNotNone(rec._abort_generation)
++        self.assertTrue(rec.abort_notified)
++        self.assertFalse(rec.is_abort_release_safe())
++
++        # Once the 1 peer that received metadata sends AbortAck, release becomes safe.
++        mgr.on_abort_ack(
++            AbortAck(room=77, prefill_rank=0, generation=rec._abort_generation)
++        )
++        self.assertTrue(rec.is_abort_release_safe())
++
++        # Releasing after drain clears the deferred abort tracker (no leak).
++        mgr.clear_deferred_abort_state(77)
++        rec.clear()
++        self.assertNotIn(77, mgr._deferred_abort_ack_tracker)
++
++    def test_host_abort_before_publish_releases_immediately(self):
++        peers = [{"rank_ip": "127.0.0.1", "rank_port": 30001, "is_dummy": False}]
++        mgr, rec = self._make_decode_receiver(bootstrap_infos=peers)
++        rec._destination = KVTransferDestination.HOST
++        self.assertTrue(rec.is_abort_release_safe())
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+
+
+From 789de0f43829d2915830b3897904765a4f937366 Mon Sep 17 00:00:00 2001
+From: Sal1y4 <233407080+Sal1y4@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:03:11 +0900
+Subject: [PATCH 2/3] feat(disagg): add hoststage one-hop direct
+ GPU-to-host-pool write engine
+
+- Export decode ShmHostTensorAllocator memfd allocations in a per-process registry
+  and auto-select the shm host allocator when SGLANG_MOONCAKE_TRANSFER_ENGINE=hoststage
+  runs with host_receive_threshold < 1.
+- Add HostStagedTransferEngine with same-host SCM_RIGHTS memfd mapping +
+  cudaHostRegisterMapped / cudaHostGetDevicePointer (WSL2/WDDM-safe UVA),
+  hybrid dispatch (<64 KiB 2D tile-parallel Triton .cs UVA kernel, >=64 KiB
+  direct cudaMemcpyAsync D2H), reusable pinned metadata buffers, and 2-hop
+  slab fallback with timeout pair quarantine.
+---
+ .../host_staged_transfer_engine.py            | 1050 +++++++++++++++++
+ .../mooncake_transfer_engine.py               |   11 +-
+ .../sglang/srt/mem_cache/pool_host/common.py  |   48 +-
+ 3 files changed, 1107 insertions(+), 2 deletions(-)
+ create mode 100644 python/sglang/srt/distributed/device_communicators/host_staged_transfer_engine.py
+
+diff --git a/python/sglang/srt/distributed/device_communicators/host_staged_transfer_engine.py b/python/sglang/srt/distributed/device_communicators/host_staged_transfer_engine.py
+new file mode 100644
+index 0000000000..fd959e3983
+--- /dev/null
++++ b/python/sglang/srt/distributed/device_communicators/host_staged_transfer_engine.py
+@@ -0,0 +1,1050 @@
++"""Host-staged and one-hop direct-write KV transfer engine for same-host GPUs
++without NVLink, PCIe P2P, or RDMA.
++
++Two data paths behind the standard ``KVTransferEngine`` interface (select with
++``SGLANG_MOONCAKE_TRANSFER_ENGINE=hoststage``):
++
++1. **One-hop direct write into peer shared Host Pool** (decode host-first PD):
++   When the decode worker allocates its HiCache host pool via
++   ``ShmHostTensorAllocator`` (automatic under ``hoststage`` +
++   ``--disaggregation-decode-host-receive-threshold < 1``), the decode engine
++   exports the host pool's backing memfd over a local Unix socket
++   (``SCM_RIGHTS``). The prefill engine mmaps and ``cudaHostRegister``-s it
++   once, then writes directly from prefill GPU VRAM into decode's physical
++   host pool RAM in a single tile-parallel Triton UVA kernel launch (or direct
++   ``cudaMemcpyAsync``) with zero intermediate slab, zero ZMQ roundtrip, and
++   zero receiver CPU/GPU copy.
++
++2. **Double-buffered pinned slab fallback** (GPU device destinations such as
++   rebootstrap / standard PD, or non-shm aux/metadata buffers):
++   Copies sender blocks into double-buffered page-locked shared host slabs
++   (overlapped sender D2H of piece i+1 with receiver H2D of piece i), with
++   optional Triton GPU gather/scatter packing for fragmented pools and
++   timeout-safe slab isolation.
++"""
++
++from __future__ import annotations
++
++import array
++import ctypes
++import glob
++import logging
++import mmap
++import os
++import socket
++import struct
++import threading
++import time
++import uuid
++import weakref
++from typing import Dict, List, Optional, Tuple
++
++import msgpack
++import numpy as np
++import torch
++import zmq
++
++from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
++    KVTransferEngine,
++    TransferIntent,
++)
++from sglang.srt.mem_cache.pool_host.common import lookup_shm_allocation
++from sglang.srt.utils.network import NetworkAddress, get_free_port
++
++logger = logging.getLogger(__name__)
++
++_DEFAULT = 4  # cudaMemcpyDefault
++_VERIFY = os.environ.get("SGLANG_HOSTSTAGE_VERIFY", "0") == "1"
++_PACK = os.environ.get("SGLANG_HOSTSTAGE_PACK", "auto")
++_PACK_BELOW = int(os.environ.get("SGLANG_HOSTSTAGE_PACK_BELOW_KB", "256")) << 10
++_DIRECT = os.environ.get("SGLANG_HOSTSTAGE_DIRECT", "1") == "1"
++_REGISTER_CHUNK_BYTES = 1 << 30  # 1 GiB chunks for cudaHostRegister
++_TILE_WORDS = 2048  # 16 KiB per CTA tile in the 2D Triton copy kernel
++_DIRECT_DMA_MIN_BLOCK = int(os.environ.get("SGLANG_HOSTSTAGE_DIRECT_DMA_KB", "64")) << 10
++
++_copy_kernel = None
++
++
++def _get_copy_kernel():
++    """2D tile-parallel Triton kernel: program (i, t) copies a tile of 8-byte
++    words from srcs[i] to dsts[i]. Works for both GPU<->GPU and GPU->UVA-pinned-host."""
++    global _copy_kernel
++    if _copy_kernel is None:
++        import triton
++        import triton.language as tl
++
++        @triton.jit
++        def _copy_blocks_2d(
++            srcs,
++            dsts,
++            nwords,
++            TILE: tl.constexpr,
++            BLOCK: tl.constexpr,
++        ):
++            i = tl.program_id(0)
++            t = tl.program_id(1)
++            n = tl.load(nwords + i)
++            start = t * TILE
++            if start >= n:
++                return
++            s = tl.load(srcs + i).to(tl.pointer_type(tl.int64))
++            d = tl.load(dsts + i).to(tl.pointer_type(tl.int64))
++            end = tl.minimum(start + TILE, n)
++            for j in range(start, end, BLOCK):
++                o = j + tl.arange(0, BLOCK)
++                m = o < end
++                tl.store(
++                    d + o,
++                    tl.load(s + o, mask=m, eviction_policy="evict_first"),
++                    mask=m,
++                    cache_modifier=".cs",
++                )
++
++        _copy_kernel = _copy_blocks_2d
++    return _copy_kernel
++
++
++class _MetaBuffers:
++    """Reusable pinned host + GPU metadata buffers for batched kernel launches,
++    eliminating per-call pageable H2D syncs and GPU allocations."""
++
++    def __init__(self, device: torch.device):
++        self.device = device
++        self.cap = 0
++        self.host: Optional[torch.Tensor] = None
++        self.dev: Optional[torch.Tensor] = None
++
++    def ensure(self, n: int) -> Tuple[torch.Tensor, torch.Tensor]:
++        if n > self.cap:
++            cap = max(n, 4096)
++            self.host = torch.empty((3, cap), dtype=torch.int64, pin_memory=True)
++            self.dev = torch.empty((3, cap), dtype=torch.int64, device=self.device)
++            self.cap = cap
++        return self.host[:, :n], self.dev[:, :n]
++
++
++def _launch_copy(
++    srcs: np.ndarray,
++    dsts: np.ndarray,
++    lens: np.ndarray,
++    meta_bufs: _MetaBuffers,
++    stream: torch.cuda.Stream,
++) -> None:
++    """Batched copy of 8-byte-aligned blocks via tile-parallel Triton kernel."""
++    k = len(srcs)
++    nwords = lens >> 3
++    max_words = int(nwords.max())
++    if max_words == 0:
++        return
++    h, d = meta_bufs.ensure(k)
++    h_np = h.numpy()
++    h_np[0] = srcs
++    h_np[1] = dsts
++    h_np[2] = nwords
++    ntiles = (max_words + _TILE_WORDS - 1) // _TILE_WORDS
++    with torch.cuda.stream(stream):
++        d.copy_(h, non_blocking=True)
++        _get_copy_kernel()[(k, ntiles)](
++            d[0], d[1], d[2], TILE=_TILE_WORDS, BLOCK=1024, num_warps=8
++        )
++
++
++class _Ranges:
++    """Registered device buffers for fast vectorized all-device checks."""
++
++    class _Attr(ctypes.Structure):
++        _fields_ = [
++            ("type", ctypes.c_int),
++            ("device", ctypes.c_int),
++            ("devicePointer", ctypes.c_void_p),
++            ("hostPointer", ctypes.c_void_p),
++            ("_reserved", ctypes.c_char * 256),
++        ]
++
++    def __init__(self, cudart):
++        self.cudart = cudart
++        self._lock = threading.Lock()
++        self.items: List[Tuple[int, int]] = []
++        self.starts: Optional[np.ndarray] = None
++        self.ends: Optional[np.ndarray] = None
++
++    def add(self, ptr: int, length: int):
++        a = self._Attr()
++        if self.cudart.cudaPointerGetAttributes(ctypes.byref(a), ctypes.c_void_p(ptr)) != 0:
++            return
++        if a.type != 2:  # cudaMemoryTypeDevice
++            return
++        with self._lock:
++            merged: List[Tuple[int, int]] = []
++            for s, e in sorted(self.items + [(ptr, ptr + length)]):
++                if merged and s <= merged[-1][1]:
++                    merged[-1] = (merged[-1][0], max(merged[-1][1], e))
++                else:
++                    merged.append((s, e))
++            self.items = merged
++            self.starts = np.array([s for s, _ in merged], dtype=np.int64)
++            self.ends = np.array([e for _, e in merged], dtype=np.int64)
++
++    def all_device(self, ptrs: np.ndarray, lens: np.ndarray) -> bool:
++        starts, ends = self.starts, self.ends
++        if starts is None:
++            return False
++        i = np.searchsorted(starts, ptrs, side="right") - 1
++        return bool(((i >= 0) & (ptrs + lens <= ends[np.maximum(i, 0)])).all())
++
++
++def _cuda_host_register_chunked(
++    ptr: int, nbytes: int, *, flags: int = 0, cudart_lib=None
++) -> List[Tuple[int, int, int]]:
++    """Pin a possibly multi-GiB mmap range in 1 GiB chunks.
++
++    Returns a list of ``(host_ptr, chunk_bytes, dev_ptr)`` tuples. When
++    ``flags`` includes ``cudaHostRegisterMapped`` (2), ``dev_ptr`` is the GPU
++    address from ``cudaHostGetDevicePointer`` (which differs from ``host_ptr``
++    under WSL2/WDDM); otherwise ``dev_ptr == host_ptr``.
++    """
++    cudart = torch.cuda.cudart()
++    registered: List[Tuple[int, int, int]] = []
++    off = 0
++    while off < nbytes:
++        chunk = min(_REGISTER_CHUNK_BYTES, nbytes - off)
++        hptr = ptr + off
++        err = int(cudart.cudaHostRegister(hptr, chunk, flags))
++        if err != 0:
++            for p, _, _ in registered:
++                try:
++                    cudart.cudaHostUnregister(p)
++                except Exception:
++                    pass
++            raise RuntimeError(
++                f"cudaHostRegister(ptr={hptr:#x}, size={chunk}, flags={flags}) failed: {err}"
++            )
++        dptr = hptr
++        if (flags & 2) and cudart_lib is not None:
++            out = ctypes.c_void_p()
++            err2 = cudart_lib.cudaHostGetDevicePointer(
++                ctypes.byref(out), ctypes.c_void_p(hptr), 0
++            )
++            if err2 != 0 or not out.value:
++                for p, _, _ in registered:
++                    try:
++                        cudart.cudaHostUnregister(p)
++                    except Exception:
++                        pass
++                cudart.cudaHostUnregister(hptr)
++                raise RuntimeError(
++                    f"cudaHostGetDevicePointer(ptr={hptr:#x}) failed: {err2}"
++                )
++            dptr = int(out.value)
++        registered.append((hptr, chunk, dptr))
++        off += chunk
++    return registered
++
++
++def _cuda_host_unregister_chunks(chunks: List[Tuple[int, int, int]]) -> None:
++    if not chunks:
++        return
++    try:
++        cudart = torch.cuda.cudart()
++        for p, _, _ in chunks:
++            try:
++                cudart.cudaHostUnregister(p)
++            except Exception:
++                pass
++    except Exception:
++        pass
++
++
++def _crc_regions(cudart, regions) -> int:
++    import zlib
++
++    crc = 0
++    for ptr, n in regions:
++        buf = (ctypes.c_char * n)()
++        err = cudart.cudaMemcpy(
++            ctypes.c_void_p(ctypes.addressof(buf)),
++            ctypes.c_void_p(ptr),
++            ctypes.c_size_t(n),
++            ctypes.c_int(_DEFAULT),
++        )
++        if err:
++            raise RuntimeError(f"cudaMemcpy readback failed ({err})")
++        crc = zlib.crc32(buf, crc)
++    return crc
++
++
++def _load_cudart():
++    import torch as _t
++
++    names = []
++    base = os.path.dirname(os.path.dirname(_t.__file__))
++    for pat in ("nvidia/cu*/lib/libcudart.so*", "nvidia/cuda_runtime/lib/libcudart.so*"):
++        names += sorted(glob.glob(os.path.join(base, pat)))
++    names += ["libcudart.so", "libcudart.so.13", "libcudart.so.12"]
++    for n in names:
++        try:
++            lib = ctypes.CDLL(n)
++            lib.cudaMemcpyAsync.argtypes = [
++                ctypes.c_void_p,
++                ctypes.c_void_p,
++                ctypes.c_size_t,
++                ctypes.c_int,
++                ctypes.c_void_p,
++            ]
++            lib.cudaMemcpyAsync.restype = ctypes.c_int
++            return lib
++        except OSError:
++            continue
++    raise RuntimeError("hoststage transfer engine: libcudart not found")
++
++
++def _memfd_create(name: str) -> int:
++    if hasattr(os, "memfd_create"):
++        return os.memfd_create(name)
++    libc = ctypes.CDLL(None, use_errno=True)
++    fd = libc.memfd_create(name.encode(), 0) if hasattr(libc, "memfd_create") else -1
++    if fd < 0:
++        raise OSError(ctypes.get_errno(), "memfd_create failed")
++    return fd
++
++
++def _default_dir(need: int) -> Optional[str]:
++    try:
++        st = os.statvfs("/dev/shm")
++        if st.f_bavail * st.f_frsize >= 2 * need:
++            return "/dev/shm"
++    except OSError:
++        pass
++    return None
++
++
++class _Slab:
++    """One page-locked shared host buffer with deterministic cleanup."""
++
++    def __init__(self, path: Optional[str], nbytes: int, create: bool):
++        self.nbytes = nbytes
++        self.create = create
++        self._keep_fd: Optional[int] = None
++        self._reg_ptrs: List[int] = []
++        self.mm: Optional[mmap.mmap] = None
++        if create and path is None:
++            fd = _memfd_create("sglang-hoststage")
++            self._keep_fd = fd
++            path = f"/proc/{os.getpid()}/fd/{fd}"
++        else:
++            fd = os.open(
++                path, os.O_RDWR | (os.O_CREAT | os.O_EXCL if create else 0), 0o600
++            )
++        self.path = path
++        try:
++            if create:
++                os.ftruncate(fd, nbytes)
++            self.mm = mmap.mmap(
++                fd, nbytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
++            )
++        finally:
++            if self._keep_fd is None:
++                os.close(fd)
++        self.ptr = ctypes.addressof(ctypes.c_char.from_buffer(self.mm))
++        self._reg_ptrs = _cuda_host_register_chunked(self.ptr, nbytes)
++
++    def close(self) -> None:
++        _cuda_host_unregister_chunks(self._reg_ptrs)
++        self._reg_ptrs = []
++        if self.mm is not None:
++            try:
++                self.mm.close()
++            except Exception:
++                pass
++            self.mm = None
++        if self._keep_fd is not None:
++            try:
++                os.close(self._keep_fd)
++            except OSError:
++                pass
++            self._keep_fd = None
++        if self.create and self.path and not self.path.startswith("/proc/"):
++            try:
++                os.unlink(self.path)
++            except OSError:
++                pass
++
++
++class _MappedRemoteShm:
++    """A remote decode host pool mmap'd and CUDA-mapped for one-hop direct writes."""
++
++    def __init__(self, remote_base: int, nbytes: int, fd: int, cudart_lib):
++        self.remote_base = remote_base
++        self.remote_end = remote_base + nbytes
++        self.nbytes = nbytes
++        self._reg_chunks: List[Tuple[int, int, int]] = []
++        self.mm: Optional[mmap.mmap] = None
++        try:
++            self.mm = mmap.mmap(
++                fd, nbytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE
++            )
++        finally:
++            os.close(fd)
++        self.local_base = ctypes.addressof(ctypes.c_char.from_buffer(self.mm))
++        # flags=2 (cudaHostRegisterMapped): exposes GPU-addressable pointer via
++        # cudaHostGetDevicePointer so Triton UVA kernels write straight over PCIe.
++        self._reg_chunks = _cuda_host_register_chunked(
++            self.local_base, nbytes, flags=2, cudart_lib=cudart_lib
++        )
++
++    def chunk_entries(self) -> List[Tuple[int, int, int, int]]:
++        """(remote_start, remote_end, host_base, dev_base) per registered chunk."""
++        out = []
++        off = 0
++        for hptr, cbytes, dptr in self._reg_chunks:
++            out.append((self.remote_base + off, self.remote_base + off + cbytes, hptr, dptr))
++            off += cbytes
++        return out
++
++    def close(self) -> None:
++        _cuda_host_unregister_chunks(self._reg_chunks)
++        self._reg_chunks = []
++        if self.mm is not None:
++            try:
++                self.mm.close()
++            except Exception:
++                pass
++            self.mm = None
++
++
++class _PeerDirectMap:
++    """Fast vectorized remote_dst -> (local_host_dst, local_dev_dst) translation."""
++
++    def __init__(self, regions: List[_MappedRemoteShm]):
++        self.regions = regions
++        entries: List[Tuple[int, int, int, int]] = []
++        for r in regions:
++            entries.extend(r.chunk_entries())
++        entries.sort(key=lambda x: x[0])
++        if entries:
++            self.starts = np.array([e[0] for e in entries], dtype=np.int64)
++            self.ends = np.array([e[1] for e in entries], dtype=np.int64)
++            self.host_deltas = np.array([e[2] - e[0] for e in entries], dtype=np.int64)
++            self.dev_deltas = np.array([e[3] - e[0] for e in entries], dtype=np.int64)
++        else:
++            self.starts = None
++            self.ends = None
++            self.host_deltas = None
++            self.dev_deltas = None
++
++    def translate(
++        self, dsts: np.ndarray, lens: np.ndarray
++    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
++        if self.starts is None:
++            return None
++        idx = np.searchsorted(self.starts, dsts, side="right") - 1
++        valid = (idx >= 0) & (dsts + lens <= self.ends[np.maximum(idx, 0)])
++        if not bool(valid.all()):
++            return None
++        return dsts + self.host_deltas[idx], dsts + self.dev_deltas[idx]
++
++    def close(self) -> None:
++        for r in self.regions:
++            r.close()
++        self.regions = []
++
++
++def _cleanup_engine(
++    own_slabs: List[_Slab],
++    peer_slabs: Dict[str, _Slab],
++    peer_direct: Dict[str, _PeerDirectMap],
++    fd_sock_path: str,
++) -> None:
++    for s in own_slabs:
++        s.close()
++    for s in peer_slabs.values():
++        s.close()
++    for m in peer_direct.values():
++        m.close()
++    try:
++        os.unlink(fd_sock_path)
++    except OSError:
++        pass
++
++
++class HostStagedTransferEngine(KVTransferEngine):
++    def __init__(
++        self, hostname: str, gpu_id: Optional[int] = None, ib_device: Optional[str] = None
++    ):
++        self.hostname = hostname
++        self.gpu_id = gpu_id if gpu_id is not None else 0
++        self.ib_device = None
++        self.slab_bytes = int(os.environ.get("SGLANG_HOSTSTAGE_SLAB_MB", "32")) << 20
++        self.num_pairs = int(os.environ.get("SGLANG_HOSTSTAGE_SLAB_PAIRS", "4"))
++        d = os.environ.get("SGLANG_HOSTSTAGE_DIR") or _default_dir(
++            2 * self.num_pairs * self.slab_bytes
++        )
++        self.shm_dir = None if d == "memfd" else d
++        self.cudart = _load_cudart()
++        self.cudart.cudaPointerGetAttributes.argtypes = [
++            ctypes.c_void_p,
++            ctypes.c_void_p,
++        ]
++        self._ranges = _Ranges(self.cudart)
++        self.ctx = zmq.Context.instance()
++
++        # Exportable shared host pools (decode side): remote_base -> (nbytes, fd).
++        self._shm_lock = threading.Lock()
++        self._exportable_shm: Dict[int, Tuple[int, int]] = {}
++        self._export_version = 0
++
++        # Mapped remote shared host pools (prefill side): session_id -> (version, _PeerDirectMap).
++        self._direct_lock = threading.Lock()
++        self._peer_direct: Dict[str, _PeerDirectMap] = {}
++        self._peer_direct_ver: Dict[str, int] = {}
++
++        # Receiver side: ZMQ REP socket + Unix domain socket for SCM_RIGHTS fd export.
++        self.port = get_free_port()
++        self.session_id = NetworkAddress(hostname, self.port).to_host_port_str()
++        self._tag = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
++        self._fd_sock_path = f"/tmp/sglang-hoststage-fd-{self._tag}.sock"
++        self._peer_slabs: Dict[str, _Slab] = {}
++        self._own: List[_Slab] = []
++        self._quarantined_pairs: List[Tuple[int, int]] = []
++
++        self._ready = threading.Event()
++        threading.Thread(target=self._serve, name="hoststage-recv", daemon=True).start()
++        threading.Thread(
++            target=self._serve_fd_export, name="hoststage-fd-export", daemon=True
++        ).start()
++        self._ready.wait()
++
++        self._free_pairs: List[Tuple[int, int]] = []
++        self._pair_cv = threading.Condition()
++        self._next_slab = 0
++        self._tls = threading.local()
++        self._stats_lock = threading.Lock()
++        self.stats = {
++            "bytes": 0,
++            "calls": 0,
++            "seconds": 0.0,
++            "direct_calls": 0,
++            "direct_bytes": 0,
++            "slab_calls": 0,
++        }
++        weakref.finalize(
++            self,
++            _cleanup_engine,
++            self._own,
++            self._peer_slabs,
++            self._peer_direct,
++            self._fd_sock_path,
++        )
++
++    # ------------------------------------------------------------------ setup
++    def register(self, ptr: int, length: int) -> None:
++        self._ranges.add(ptr, length)
++        if _DIRECT and length > 0:
++            shm = lookup_shm_allocation(ptr, length)
++            if shm is not None:
++                base_ptr, alloc_bytes, fd = shm
++                with self._shm_lock:
++                    if base_ptr not in self._exportable_shm:
++                        self._exportable_shm[base_ptr] = (alloc_bytes, fd)
++                        self._export_version += 1
++
++    def deregister(self, ptr: int) -> None:
++        pass
++
++    def batch_register(self, ptrs: List[int], lengths: List[int]) -> None:
++        for p, n in zip(ptrs, lengths):
++            self.register(p, n)
++
++    def batch_deregister(self, ptrs: List[int]) -> int:
++        return 0
++
++    def _new_slab(self) -> int:
++        path = (
++            os.path.join(self.shm_dir, f"sglang-hoststage-{self._tag}-{self._next_slab}")
++            if self.shm_dir
++            else None
++        )
++        self._next_slab += 1
++        self._own.append(_Slab(path, self.slab_bytes, create=True))
++        return len(self._own) - 1
++
++    def _take_pair(self) -> Tuple[int, int]:
++        with self._pair_cv:
++            while not self._free_pairs:
++                if self._next_slab < 2 * self.num_pairs:
++                    return self._new_slab(), self._new_slab()
++                self._pair_cv.wait()
++            return self._free_pairs.pop()
++
++    def _give_pair(self, pair: Tuple[int, int]) -> None:
++        with self._pair_cv:
++            self._free_pairs.append(pair)
++            self._pair_cv.notify()
++
++    def _quarantine_pair(self, pair: Tuple[int, int]) -> None:
++        """Isolate a slab pair whose receiver ACK timed out so a slow peer
++        reading it can never be overwritten by a subsequent transfer."""
++        with self._pair_cv:
++            self._quarantined_pairs.append(pair)
++            logger.warning(
++                "hoststage: quarantined slab pair %s after unacknowledged failure "
++                "(total quarantined: %d)",
++                pair,
++                len(self._quarantined_pairs),
++            )
++
++    def _stream(self) -> torch.cuda.Stream:
++        s = getattr(self._tls, "stream", None)
++        if s is None:
++            torch.cuda.set_device(self.gpu_id)
++            s = self._tls.stream = torch.cuda.Stream()
++        return s
++
++    def _meta_bufs(self) -> _MetaBuffers:
++        mb = getattr(self._tls, "meta_bufs", None)
++        if mb is None:
++            mb = self._tls.meta_bufs = _MetaBuffers(torch.device(f"cuda:{self.gpu_id}"))
++        return mb
++
++    def _staging(self) -> torch.Tensor:
++        buf = getattr(self._tls, "staging", None)
++        if buf is None:
++            buf = self._tls.staging = torch.empty(
++                self.slab_bytes, dtype=torch.uint8, device=f"cuda:{self.gpu_id}"
++            )
++        return buf
++
++    def _sock(self, session_id: str):
++        socks = getattr(self._tls, "socks", None)
++        if socks is None:
++            socks = self._tls.socks = {}
++        s = socks.get(session_id)
++        if s is None:
++            s = self.ctx.socket(zmq.REQ)
++            s.setsockopt(zmq.LINGER, 0)
++            s.connect(f"tcp://{session_id}")
++            socks[session_id] = s
++        return s
++
++    # -------------------------------------------------------- direct shm export
++    def _serve_fd_export(self) -> None:
++        try:
++            os.unlink(self._fd_sock_path)
++        except OSError:
++            pass
++        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++        srv.bind(self._fd_sock_path)
++        srv.listen(16)
++        while True:
++            try:
++                conn, _ = srv.accept()
++            except OSError:
++                break
++            try:
++                req_bytes = conn.recv(8)
++                if len(req_bytes) != 8:
++                    continue
++                (want_base,) = struct.unpack("<Q", req_bytes)
++                with self._shm_lock:
++                    entry = self._exportable_shm.get(want_base)
++                if entry is None:
++                    conn.sendall(struct.pack("<Q", 0))
++                    continue
++                nbytes, fd = entry
++                conn.sendmsg(
++                    [struct.pack("<Q", nbytes)],
++                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))],
++                )
++            except Exception as e:
++                logger.error("hoststage fd export failed: %s", e)
++            finally:
++                conn.close()
++
++    def _fetch_peer_shm(self, session_id: str) -> Optional[_PeerDirectMap]:
++        """Query peer for exportable shared host pools and mmap+pin them."""
++        if not _DIRECT:
++            return None
++        with self._direct_lock:
++            existing = self._peer_direct.get(session_id)
++            if existing is not None:
++                return existing
++
++        s = self.ctx.socket(zmq.REQ)
++        s.setsockopt(zmq.LINGER, 0)
++        try:
++            s.connect(f"tcp://{session_id}")
++            s.send(msgpack.packb(["export_shm"]))
++            if not s.poll(5000):
++                return None
++            resp = msgpack.unpackb(s.recv())
++        finally:
++            s.close()
++
++        if not isinstance(resp, list) or len(resp) < 3 or resp[0] != "shm":
++            return None
++        fd_sock_path, ver, items = resp[1], int(resp[2]), resp[3]
++        if not items or not os.path.exists(fd_sock_path):
++            dmap = _PeerDirectMap([])
++            with self._direct_lock:
++                self._peer_direct[session_id] = dmap
++                self._peer_direct_ver[session_id] = ver
++            return dmap
++
++        torch.cuda.set_device(self.gpu_id)
++        mapped: List[_MappedRemoteShm] = []
++        for remote_base, expected_bytes in items:
++            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
++            try:
++                cli.connect(fd_sock_path)
++                cli.sendall(struct.pack("<Q", int(remote_base)))
++                fds = array.array("i")
++                msg, ancdata, _, _ = cli.recvmsg(
++                    8, socket.CMSG_SPACE(fds.itemsize)
++                )
++                for cmsg_level, cmsg_type, cmsg_data in ancdata:
++                    if (
++                        cmsg_level == socket.SOL_SOCKET
++                        and cmsg_type == socket.SCM_RIGHTS
++                    ):
++                        fds.frombytes(
++                            cmsg_data[: len(cmsg_data) - (len(cmsg_data) % fds.itemsize)]
++                        )
++                if len(msg) != 8 or not fds:
++                    continue
++                (nbytes,) = struct.unpack("<Q", msg)
++                if nbytes != expected_bytes:
++                    os.close(fds[0])
++                    continue
++                mapped.append(
++                    _MappedRemoteShm(int(remote_base), nbytes, fds[0], self.cudart)
++                )
++            finally:
++                cli.close()
++
++        dmap = _PeerDirectMap(mapped)
++        with self._direct_lock:
++            old = self._peer_direct.get(session_id)
++            if old is not None:
++                dmap.close()
++                return old
++            self._peer_direct[session_id] = dmap
++            self._peer_direct_ver[session_id] = ver
++        logger.info(
++            "hoststage: mapped %d shared host pool(s) (%d MiB) from %s for one-hop direct write",
++            len(mapped),
++            sum(m.nbytes for m in mapped) >> 20,
++            session_id,
++        )
++        return dmap
++
++    # ------------------------------------------------------------------ send
++    def batch_transfer_sync(
++        self,
++        session_id: str,
++        buffers: List[int],
++        peer_buffer_addresses: List[int],
++        lengths: List[int],
++        intent: Optional[TransferIntent] = None,
++    ) -> int:
++        if not buffers:
++            return 0
++        t0 = time.perf_counter()
++        nbytes = sum(lengths)
++        try:
++            used_direct = self._try_direct_transfer(
++                session_id, buffers, peer_buffer_addresses, lengths
++            )
++            if not used_direct:
++                self._slab_transfer(
++                    session_id, buffers, peer_buffer_addresses, lengths
++                )
++        except Exception as e:
++            logger.error("hoststage transfer to %s failed: %s", session_id, e)
++            return -1
++        dt = time.perf_counter() - t0
++        with self._stats_lock:
++            self.stats["bytes"] += nbytes
++            self.stats["calls"] += 1
++            self.stats["seconds"] += dt
++            if used_direct:
++                self.stats["direct_calls"] += 1
++                self.stats["direct_bytes"] += nbytes
++            else:
++                self.stats["slab_calls"] += 1
++        return 0
++
++    def _try_direct_transfer(
++        self,
++        session_id: str,
++        buffers: List[int],
++        dsts: List[int],
++        lengths: List[int],
++    ) -> bool:
++        """One-hop direct write from prefill GPU VRAM straight into decode's
++        mmap'd + cudaHostRegister'd HiCache host pool."""
++        if not _DIRECT:
++            return False
++        dmap = self._fetch_peer_shm(session_id)
++        if dmap is None or dmap.starts is None:
++            return False
++
++        d_np = np.asarray(dsts, dtype=np.int64)
++        n_np = np.asarray(lengths, dtype=np.int64)
++        translated = dmap.translate(d_np, n_np)
++        if translated is None:
++            return False
++        local_host_dsts, local_dev_dsts = translated
++
++        s_np = np.asarray(buffers, dtype=np.int64)
++        stream = self._stream()
++
++        # Hybrid one-hop dispatch:
++        # - Large/contiguous blocks (>= 64 KiB mean, e.g. page_size=64): direct
++        #   hardware Copy Engine cudaMemcpyAsync D2H (~32-36 GB/s, zero SM usage).
++        # - Small/fragmented blocks (< 64 KiB mean, e.g. page_size=1): single
++        #   tile-parallel Triton UVA streaming-store kernel (~25 GB/s, 20x+ over
++        #   per-block DMA launch overhead).
++        aligned = not bool(((s_np | local_dev_dsts | n_np) & 7).any())
++        use_uva_kernel = (
++            aligned
++            and len(buffers) >= 2
++            and float(n_np.mean()) < _DIRECT_DMA_MIN_BLOCK
++            and self._ranges.all_device(s_np, n_np)
++        )
++        if use_uva_kernel:
++            _launch_copy(s_np, local_dev_dsts, n_np, self._meta_bufs(), stream)
++        else:
++            for src, ldst, n in zip(buffers, local_host_dsts.tolist(), lengths):
++                err = self.cudart.cudaMemcpyAsync(
++                    ldst, src, n, _DEFAULT, stream.cuda_stream
++                )
++                if err:
++                    raise RuntimeError(f"direct cudaMemcpyAsync D2H failed ({err})")
++        stream.synchronize()
++
++        if _VERIFY:
++            src_crc = _crc_regions(self.cudart, list(zip(buffers, lengths)))
++            dst_crc = _crc_regions(
++                self.cudart, list(zip(local_host_dsts.tolist(), lengths))
++            )
++            if src_crc != dst_crc:
++                raise RuntimeError(
++                    f"hoststage direct verify MISMATCH: src={src_crc} dst={dst_crc}"
++                )
++        return True
++
++    def _pieces(self, buffers, dsts, lengths):
++        piece, used = [], 0
++        for src, dst, n in zip(buffers, dsts, lengths):
++            off = 0
++            while off < n:
++                k = min(n - off, self.slab_bytes - used)
++                piece.append((src + off, dst + off, k, used))
++                used += k
++                off += k
++                if used == self.slab_bytes:
++                    yield piece
++                    piece, used = [], 0
++        if piece:
++            yield piece
++
++    def _pack_arrays(self, buffers, dsts, lengths):
++        if _PACK == "0" or len(buffers) < 2:
++            return None
++        s = np.asarray(buffers, dtype=np.int64)
++        d = np.asarray(dsts, dtype=np.int64)
++        n = np.asarray(lengths, dtype=np.int64)
++        if _PACK != "1" and n.mean() >= _PACK_BELOW:
++            return None
++        if (
++            n.max() > self.slab_bytes
++            or ((s | d | n) & 7).any()
++            or not self._ranges.all_device(s, n)
++        ):
++            return None
++        return s, d, n
++
++    def _packed_pieces(self, s, d, n):
++        end = np.cumsum(n)
++        start = 0
++        while start < len(n):
++            base = end[start] - n[start]
++            stop = int(np.searchsorted(end, base + self.slab_bytes, side="right"))
++            offs = end[start:stop] - n[start:stop] - base
++            yield s[start:stop], d[start:stop], n[start:stop], offs, int(
++                end[stop - 1] - base
++            )
++            start = stop
++
++    def _slab_transfer(self, session_id, buffers, dsts, lengths):
++        stream = self._stream()
++        sock = self._sock(session_id)
++        packed = self._pack_arrays(buffers, dsts, lengths)
++        pair = self._take_pair()
++        inflight, pending = False, None
++        ack_unsettled = False
++        try:
++            pieces = (
++                self._packed_pieces(*packed)
++                if packed is not None
++                else self._pieces(buffers, dsts, lengths)
++            )
++            for i, piece in enumerate(pieces):
++                slab = self._own[pair[i % 2]]
++                if packed is not None:
++                    s, d, n, offs, total = piece
++                    staging = self._staging()
++                    _launch_copy(
++                        s, offs + staging.data_ptr(), n, self._meta_bufs(), stream
++                    )
++                    err = self.cudart.cudaMemcpyAsync(
++                        slab.ptr, staging.data_ptr(), total, _DEFAULT, stream.cuda_stream
++                    )
++                    if err:
++                        raise RuntimeError(f"cudaMemcpyAsync D2H failed ({err})")
++                    msg = [
++                        slab.path,
++                        slab.nbytes,
++                        None,
++                        _VERIFY,
++                        d.tobytes(),
++                        offs.tobytes(),
++                        n.tobytes(),
++                    ]
++                    piece = (
++                        list(zip(s.tolist(), d.tolist(), n.tolist(), offs.tolist()))
++                        if _VERIFY
++                        else None
++                    )
++                else:
++                    for src, _, n, off in piece:
++                        err = self.cudart.cudaMemcpyAsync(
++                            slab.ptr + off, src, n, _DEFAULT, stream.cuda_stream
++                        )
++                        if err:
++                            raise RuntimeError(f"cudaMemcpyAsync D2H failed ({err})")
++                    msg = [
++                        slab.path,
++                        slab.nbytes,
++                        [(off, dst, n) for _, dst, n, off in piece],
++                        _VERIFY,
++                    ]
++                stream.synchronize()
++                if inflight:
++                    self._wait_ack(sock, pending if _VERIFY else None)
++                    inflight = False
++                sock.send(msgpack.packb(msg))
++                inflight, pending = True, piece
++            if inflight:
++                self._wait_ack(sock, pending if _VERIFY else None)
++                inflight = False
++        except Exception:
++            ack_unsettled = inflight
++            old = self._tls.socks.pop(session_id, None)
++            if old is not None:
++                old.close()
++            raise
++        finally:
++            if ack_unsettled:
++                # Never return a slab pair whose peer may still be reading it.
++                self._quarantine_pair(pair)
++            else:
++                self._give_pair(pair)
++
++    def _wait_ack(self, sock, piece=None, timeout_ms: int = 30000):
++        if not sock.poll(timeout_ms):
++            raise TimeoutError("no ack from receiver")
++        ok = sock.recv()
++        if ok.startswith(b"ok:") and piece is not None:
++            mine = _crc_regions(self.cudart, [(src, n) for src, _, n, _ in piece])
++            if int(ok[3:]) != mine:
++                raise RuntimeError(
++                    f"hoststage verify MISMATCH: piece of {len(piece)} blocks"
++                )
++        elif not ok.startswith(b"ok"):
++            raise RuntimeError(f"receiver error: {ok[:200]!r}")
++
++    def send_probe(self, peer_session_id: str) -> int:
++        s = self.ctx.socket(zmq.REQ)
++        s.setsockopt(zmq.LINGER, 0)
++        try:
++            s.connect(f"tcp://{peer_session_id}")
++            s.send(msgpack.packb(["probe"]))
++            return 0 if s.poll(2000) and s.recv() == b"ok" else -1
++        finally:
++            s.close()
++
++    # ------------------------------------------------------------------ receive
++    def _serve(self):
++        torch.cuda.set_device(self.gpu_id)
++        stream = torch.cuda.Stream()
++        meta_bufs = _MetaBuffers(torch.device(f"cuda:{self.gpu_id}"))
++        sock = self.ctx.socket(zmq.REP)
++        sock.bind(f"tcp://*:{self.port}")
++        staging = None
++        self._ready.set()
++        while True:
++            msg = msgpack.unpackb(sock.recv())
++            try:
++                if msg[0] == "probe":
++                    sock.send(b"ok")
++                    continue
++                if msg[0] == "export_shm":
++                    with self._shm_lock:
++                        items = [
++                            [base_ptr, nbytes]
++                            for base_ptr, (nbytes, _) in self._exportable_shm.items()
++                        ]
++                        ver = self._export_version
++                    sock.send(msgpack.packb(["shm", self._fd_sock_path, ver, items]))
++                    continue
++
++                reply = b"ok"
++                path, nbytes, items = msg[:3]
++                verify = len(msg) > 3 and msg[3]
++                slab = self._peer_slabs.get(path)
++                if slab is None:
++                    slab = self._peer_slabs[path] = _Slab(path, nbytes, create=False)
++                scattered = False
++                if items is None:
++                    d, offs, n = (np.frombuffer(b, dtype=np.int64) for b in msg[4:7])
++                    if self._ranges.all_device(d, n):
++                        if staging is None or staging.numel() < nbytes:
++                            staging = torch.empty(
++                                nbytes, dtype=torch.uint8, device=f"cuda:{self.gpu_id}"
++                            )
++                        total = int(offs[-1] + n[-1])
++                        err = self.cudart.cudaMemcpyAsync(
++                            staging.data_ptr(),
++                            slab.ptr,
++                            total,
++                            _DEFAULT,
++                            stream.cuda_stream,
++                        )
++                        if err:
++                            raise RuntimeError(f"cudaMemcpyAsync H2D failed ({err})")
++                        _launch_copy(
++                            offs + staging.data_ptr(), d, n, meta_bufs, stream
++                        )
++                        scattered = True
++                    items = (
++                        list(zip(offs.tolist(), d.tolist(), n.tolist()))
++                        if (verify or not scattered)
++                        else []
++                    )
++                if not scattered:
++                    for off, dst, n in items:
++                        err = self.cudart.cudaMemcpyAsync(
++                            dst, slab.ptr + off, n, _DEFAULT, stream.cuda_stream
++                        )
++                        if err:
++                            raise RuntimeError(f"cudaMemcpyAsync H2D failed ({err})")
++                stream.synchronize()
++                if verify:
++                    reply = b"ok:%d" % _crc_regions(
++                        self.cudart, [(dst, n) for _, dst, n in items]
++                    )
++                sock.send(reply)
++            except Exception as e:
++                logger.error("hoststage receive failed: %s", e)
++                sock.send(repr(e).encode())
+diff --git a/python/sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py b/python/sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py
+index e04b823002..44ae83bfd7 100644
+--- a/python/sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py
++++ b/python/sglang/srt/distributed/device_communicators/mooncake_transfer_engine.py
+@@ -364,9 +364,18 @@ def init_mooncake_transfer_engine(
+             ),
+             gpu_id=gpu_id,
+         )
++    elif backend == "hoststage":
++        from sglang.srt.distributed.device_communicators.host_staged_transfer_engine import (
++            HostStagedTransferEngine,
++        )
++
++        _mooncake_transfer_engine = HostStagedTransferEngine(
++            hostname=hostname, gpu_id=gpu_id
++        )
+     else:
+         raise ValueError(
+-            f"SGLANG_MOONCAKE_TRANSFER_ENGINE must be 'te' or 'tent', got {backend!r}"
++            "SGLANG_MOONCAKE_TRANSFER_ENGINE must be 'te', 'tent' or 'hoststage', "
++            f"got {backend!r}"
+         )
+     return _mooncake_transfer_engine
+ 
+diff --git a/python/sglang/srt/mem_cache/pool_host/common.py b/python/sglang/srt/mem_cache/pool_host/common.py
+index e1427976e3..bcf9e7f795 100644
+--- a/python/sglang/srt/mem_cache/pool_host/common.py
++++ b/python/sglang/srt/mem_cache/pool_host/common.py
+@@ -7,6 +7,7 @@ import logging
+ import math
+ import os
+ import resource
++import threading
+ import time
+ import weakref
+ from collections import defaultdict
+@@ -22,7 +23,7 @@ from sglang.srt.mem_cache.storage.mmap import (
+     tensor_uses_hugepage,
+ )
+ from sglang.srt.mem_cache.storage.mmap.mmap_allocator import hugepage_size_requested
+-from sglang.srt.runtime_context import get_memory
++from sglang.srt.runtime_context import get_disagg, get_memory
+ from sglang.srt.utils import is_hip
+ 
+ logger = logging.getLogger(__name__)
+@@ -32,6 +33,33 @@ _is_hip = is_hip()
+ _CUDA_HOST_REGISTERED_RANGES_ATTR = "_sglang_cuda_host_registered_ranges"
+ _HOST_LOCKED_RANGE_ATTR = "_sglang_host_locked_range"
+ 
++# Process-local registry of ShmHostTensorAllocator backing fds:
++# base_ptr -> (alloc_bytes, fd). Allows same-host transfer engines (e.g.
++# hoststage) to export the decode HiCache host pool for one-hop direct GPU writes.
++_SHM_ALLOC_LOCK = threading.Lock()
++_SHM_ALLOCATIONS: dict[int, tuple[int, int]] = {}
++
++
++def register_shm_allocation(base_ptr: int, nbytes: int, fd: int) -> None:
++    with _SHM_ALLOC_LOCK:
++        _SHM_ALLOCATIONS[base_ptr] = (nbytes, fd)
++
++
++def unregister_shm_allocation(base_ptr: int) -> None:
++    with _SHM_ALLOC_LOCK:
++        _SHM_ALLOCATIONS.pop(base_ptr, None)
++
++
++def lookup_shm_allocation(ptr: int, nbytes: int) -> Optional[tuple[int, int, int]]:
++    """Return (base_ptr, alloc_bytes, fd) if [ptr, ptr + nbytes) lies within a
++    live ShmHostTensorAllocator mapping, else None."""
++    end = ptr + nbytes
++    with _SHM_ALLOC_LOCK:
++        for base_ptr, (alloc_bytes, fd) in _SHM_ALLOCATIONS.items():
++            if base_ptr <= ptr and end <= base_ptr + alloc_bytes:
++                return base_ptr, alloc_bytes, fd
++    return None
++
+ 
+ class HostTensorAllocator:
+     def __init__(self):
+@@ -70,6 +98,7 @@ class ShmHostTensorAllocator(HostTensorAllocator):
+         super().__init__()
+         self.fds = []
+         self.mms = []
++        self._base_ptrs = []
+ 
+     @property
+     def fd(self):
+@@ -88,11 +117,18 @@ class ShmHostTensorAllocator(HostTensorAllocator):
+         from sglang.srt.mem_cache.storage.mmap import alloc_shm
+ 
+         tensor, fd, mm = alloc_shm(dims, dtype)
++        base_ptr = int(tensor.data_ptr())
++        alloc_bytes = len(mm)
++        register_shm_allocation(base_ptr, alloc_bytes, fd)
+         self.fds.append(fd)
+         self.mms.append(mm)
++        self._base_ptrs.append(base_ptr)
+         return tensor
+ 
+     def __del__(self):
++        for ptr in getattr(self, "_base_ptrs", []):
++            unregister_shm_allocation(ptr)
++        self._base_ptrs = []
+         for fd in getattr(self, "fds", []):
+             if fd is not None:
+                 try:
+@@ -191,6 +227,16 @@ def get_allocator_type() -> str:
+                     return "shm"
+             except Exception:
+                 pass
++    if backend is None and envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get() == "hoststage":
++        try:
++            disagg = get_disagg()
++            if (
++                disagg.disaggregation_mode == "decode"
++                and disagg.disaggregation_decode_host_receive_threshold < 1
++            ):
++                return "shm"
++        except (RuntimeError, ValueError):
++            pass
+     return backend or "default"
+ 
+ 
+-- 
+2.43.0
+
+
+From cf579a774bc4c3fa0ef19eea9df4fd540c28df02 Mon Sep 17 00:00:00 2001
+From: Sal1y4 <233407080+Sal1y4@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:10:56 +0900
+Subject: [PATCH 3/3] feat(disagg): add bounded chunked host-to-device restore
+ with admission guard
+
+- Add SGLANG_DISAGG_HOST_RESTORE_CHUNK_TOKENS (default 0) to pace host-to-device
+  KV restores FIFO across decode iterations when running_batch is non-empty,
+  while still draining in one shot when decode is idle.
+- Keep req.kv.retraction_backup non-None until the final restore chunk is
+  submitted and guard admission + _host_restores_ready on retraction_backup is None,
+  preventing premature admission of unstarted or half-restored requests.
+- Synchronize any in-flight chunk event in discard_kv_cache_backup before freeing
+  host pages on mid-restore abort.
+- Add unit tests in test_decode_host_restore_chunking.py.
+---
+ python/sglang/srt/disaggregation/decode.py    |  45 +++-
+ python/sglang/srt/environ.py                  |   3 +
+ python/sglang/srt/managers/req.py             |   8 +
+ python/sglang/srt/mem_cache/common.py         |  35 ++-
+ .../srt/mem_cache/unified_radix_cache.py      | 150 +++++++----
+ .../test_decode_host_restore_chunking.py      | 241 ++++++++++++++++++
+ 6 files changed, 416 insertions(+), 66 deletions(-)
+ create mode 100644 test/registered/unit/disaggregation/test_decode_host_restore_chunking.py
+
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+index 9b59fac2f2..e37e7b4e54 100644
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -4596,7 +4596,7 @@ class SchedulerDisaggregationDecodeMixin:
+         host_restore = get_disagg().disaggregation_decode_host_receive_threshold < 1
+         restores_ready = set()
+         if host_restore:
+-            self._start_host_restores()
++            self._start_host_restores(running_empty=running_batch.is_empty())
+             restores_ready = self._host_restores_ready()
+ 
+         curr_batch_size = running_batch.batch_size()
+@@ -4617,11 +4617,18 @@ class SchedulerDisaggregationDecodeMixin:
+         can_run_list: List[Req] = []
+ 
+         for req in self.waiting_queue:
+-            # A request restored from host memory waits until its copy has finished.
++            # A request restored from host memory waits until every restore
++            # chunk has been submitted (retraction_backup cleared) and the
++            # final copy has finished on every rank.
+             if len(can_run_list) < num_not_used_batch and (
+                 not host_restore
+-                or req.kv.restore_done_event is None
+-                or id(req) in restores_ready
++                or (
++                    req.kv.retraction_backup is None
++                    and (
++                        req.kv.restore_done_event is None
++                        or id(req) in restores_ready
++                    )
++                )
+             ):
+                 can_run_list.append(req)
+                 if req.kv.restore_done_event is not None:
+@@ -4665,11 +4672,15 @@ class SchedulerDisaggregationDecodeMixin:
+         self.sampling_params_pool.admit(new_batch.reqs)
+         return new_batch
+ 
+-    def _start_host_restores(self: Scheduler) -> None:
+-        """Start the host-to-device copy of every waiting request received into
+-        host memory. A request joins a batch only once its copy has finished on
+-        every rank that shares it (`_host_restores_ready`), so the scheduler does
+-        not wait for a copy on the host; under PP, admission waits for it there."""
++    def _start_host_restores(
++        self: Scheduler, *, running_empty: bool = False
++    ) -> None:
++        """Start (or advance) the host-to-device copy of waiting requests
++        received into host memory. A request joins a batch only once every
++        restore chunk has been submitted and its final copy has finished on
++        every rank that shares it (`_host_restores_ready`), so the scheduler
++        does not wait for a copy on the host; under PP, admission waits for it
++        there."""
+         reqs = [
+             req for req in self.waiting_queue if req.kv.retraction_backup is not None
+         ]
+@@ -4691,6 +4702,17 @@ class SchedulerDisaggregationDecodeMixin:
+             # only the copy stream, as HiCache loads do: index preparation must
+             # not wait for the forward (the direct backend reads it on the host).
+             engine.host_to_device_stream.wait_stream(self.forward_stream)
++        chunk_tokens = envs.SGLANG_DISAGG_HOST_RESTORE_CHUNK_TOKENS.get()
++        if chunk_tokens > 0 and not running_empty:
++            # Pace restores FIFO with a deterministic per-iteration token budget
++            # across all TP/CP ranks so long prompts do not stall active decode.
++            start_restore_kv_cache(
++                reqs[0],
++                self.tree_cache,
++                copy_stream=self.forward_stream if on_forward else None,
++                max_tokens=chunk_tokens,
++            )
++            return
+         for req in reqs:
+             start_restore_kv_cache(
+                 req,
+@@ -4711,7 +4733,10 @@ class SchedulerDisaggregationDecodeMixin:
+         (`finish_restore_kv_cache`) waits for the copy on the host, as the
+         synchronous restore did, so every stage admits the same requests."""
+         pending = [
+-            req for req in self.waiting_queue if req.kv.restore_done_event is not None
++            req
++            for req in self.waiting_queue
++            if req.kv.retraction_backup is None
++            and req.kv.restore_done_event is not None
+         ]
+         if not pending:
+             return set()
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index aed463ddd3..300474e998 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -958,6 +958,9 @@ class Envs:
+     # Enable deferred decode pre-allocation and non-blocking admission under
+     # overlap scheduling independently of SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
+     SGLANG_ENABLE_DISAGG_DECODE_NONBLOCKING_ADMIT = EnvBool(False)
++    # Bounded host-to-device restore budget (tokens per decode iteration) when
++    # a decode batch is running. 0 restores each waiting request in one shot.
++    SGLANG_DISAGG_HOST_RESTORE_CHUNK_TOKENS = EnvInt(0)
+ 
+     # ===================================================================
+     # Distributed and model-parallel runtime
+diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
+index 8994f7f4a6..8658ed4967 100644
+--- a/python/sglang/srt/managers/req.py
++++ b/python/sglang/srt/managers/req.py
+@@ -194,6 +194,11 @@ class ReqKvInfo:
+     # batch once it has completed on every rank that shares the request (under PP,
+     # admission waits for it), and freeing the row waits for it.
+     restore_done_event: Optional[Any] = None
++    # Incremental chunked-restore progress when host-to-device restore is paced
++    # across decode iterations (retraction_backup stays non-None until final chunk).
++    restore_submitted_tokens: int = 0
++    restore_total_tokens: int = 0
++    restore_pending_transfers: Optional[Any] = None
+ 
+     # Mamba state: an independent resource; whether it is held is `holds_mamba`.
+     mamba_pool_idx: Optional[torch.Tensor] = None  # shape (1)
+@@ -335,6 +340,9 @@ class ReqKvInfo:
+         self.mamba_cow_src_index = None
+         self.mamba_needs_clear = False
+         self.kv_committed_len = 0
++        self.restore_submitted_tokens = 0
++        self.restore_total_tokens = 0
++        self.restore_pending_transfers = None
+ 
+ 
+ class Req(ReqDllmMixin):
+diff --git a/python/sglang/srt/mem_cache/common.py b/python/sglang/srt/mem_cache/common.py
+index 35ac5a5a68..e643ab9a06 100644
+--- a/python/sglang/srt/mem_cache/common.py
++++ b/python/sglang/srt/mem_cache/common.py
+@@ -426,21 +426,32 @@ def restore_kv_cache(
+ 
+ 
+ def start_restore_kv_cache(
+-    req: Req, tree_cache: BasePrefixCache, *, copy_stream=None
+-) -> None:
++    req: Req,
++    tree_cache: BasePrefixCache,
++    *,
++    copy_stream=None,
++    max_tokens: Optional[int] = None,
++) -> bool:
+     """``restore_kv_cache`` from the host pool without ordering later work after
+-    the copy: ``req`` may run once ``req.kv.restore_done_event`` has completed.
++    the copy: ``req`` may run once ``req.kv.restore_done_event`` has completed
++    and ``req.kv.retraction_backup`` has been cleared.
+     The copy alone runs on ``copy_stream`` when given (see
+-    `UnifiedRadixCache.start_restore_kv_cache`)."""
++    `UnifiedRadixCache.start_restore_kv_cache`). Returns True once the final
++    chunk of the restore has been submitted."""
+     if req.seqlen <= 1:
+-        return
++        return True
+ 
+     unified_cache = cast("UnifiedRadixCache", tree_cache)
+     assert req.kv.retraction_backup is not None
+-    unified_cache.start_restore_kv_cache(
+-        req, req.kv.retraction_backup, copy_stream=copy_stream
++    done = unified_cache.start_restore_kv_cache(
++        req,
++        req.kv.retraction_backup,
++        copy_stream=copy_stream,
++        max_tokens=max_tokens,
+     )
+-    req.kv.retraction_backup = None
++    if done:
++        req.kv.retraction_backup = None
++    return done
+ 
+ 
+ def finish_restore_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
+@@ -453,6 +464,14 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
+     backup = req.kv.retraction_backup
+     if backup is None:
+         return
++    # If aborted mid-chunked-restore, wait for any submitted chunk copies before
++    # returning the host slots to the pool.
++    if req.kv.restore_done_event is not None:
++        req.kv.restore_done_event.synchronize()
++        req.kv.restore_done_event = None
++    req.kv.restore_pending_transfers = None
++    req.kv.restore_submitted_tokens = 0
++    req.kv.restore_total_tokens = 0
+     # A host-pool backup holds host pages; a cpu_tensor one only CPU tensors.
+     if backup.host_indices is not None:
+         cast("UnifiedRadixCache", tree_cache).discard_kv_cache_backup(backup)
+diff --git a/python/sglang/srt/mem_cache/unified_radix_cache.py b/python/sglang/srt/mem_cache/unified_radix_cache.py
+index 8549d5fa93..215f236d4f 100644
+--- a/python/sglang/srt/mem_cache/unified_radix_cache.py
++++ b/python/sglang/srt/mem_cache/unified_radix_cache.py
+@@ -2594,75 +2594,129 @@ class UnifiedRadixCache(BasePrefixCache):
+         backup: RetractionBackup,
+         *,
+         copy_stream: Optional[torch.cuda.Stream] = None,
+-    ) -> None:
++        max_tokens: Optional[int] = None,
++    ) -> bool:
+         """Start copying ``backup`` into ``req``'s row without ordering later
+         work after the copy; the row may be read once ``req.kv.restore_done_event``
+-        has completed. Page moves and frees wait for the copy as for a HiCache
+-        load; the host slots stay reserved until finish_restore_kv_cache, or
+-        freeing the row (free_kv_row), returns them after the copy.
++        has completed and ``start_restore_kv_cache`` has returned True. Page moves
++        and frees wait for the copy as for a HiCache load; the host slots stay
++        reserved until finish_restore_kv_cache, or freeing the row (free_kv_row),
++        returns them after the copy.
++
++        When ``max_tokens`` is positive and the restore is a single full-KV
++        transfer, submits at most one page-aligned chunk of ``max_tokens`` tokens
++        per call and returns False until the final chunk is submitted.
+ 
+         The copy's ids are built, and the copy is recorded, on the current
+         stream, the one page moves read the record on. With ``copy_stream``,
+         only the copy, its index preparation included, runs there, ordered
+         after the current stream's work so far."""
+-        device_indices, current_transfers = self._retraction_device_transfers(req)
+-        assert len(backup.host_indices) == len(device_indices), (
+-            f"Host backup has {len(backup.host_indices)} slots, but restore has "
+-            f"{len(device_indices)}"
+-        )
+-        # The host slots fill with the backup's own copies.
+-        for event in backup.copy_events:
+-            device_module.current_stream().wait_event(event)
++        engine = self.cache_controller.l2_transfer_engine
+ 
+-        current_by_name = {transfer.name: transfer for transfer in current_transfers}
+-        saved_by_name = {
+-            transfer.name: transfer for transfer in backup.pool_transfers or []
+-        }
+-        assert current_by_name.keys() == saved_by_name.keys(), (
+-            f"Host backup pools {set(saved_by_name)} do not match restore pools "
+-            f"{set(current_by_name)}"
+-        )
+-        restored_transfers = [
+-            replace(
+-                saved,
+-                device_indices=current_by_name[name].device_indices,
++        if req.kv.restore_pending_transfers is None:
++            device_indices, current_transfers = self._retraction_device_transfers(req)
++            assert len(backup.host_indices) == len(device_indices), (
++                f"Host backup has {len(backup.host_indices)} slots, but restore has "
++                f"{len(device_indices)}"
+             )
+-            for name, saved in saved_by_name.items()
+-        ]
+-        resolved = self.cache_controller._resolve_device_transfers(
+-            restored_transfers or None,
+-            kv_device_indices=device_indices,
+-            kv_host_indices=backup.host_indices,
+-        )
+-        assert resolved is not None or not restored_transfers
++            # The host slots fill with the backup's own copies.
++            for event in backup.copy_events:
++                device_module.current_stream().wait_event(event)
++
++            current_by_name = {transfer.name: transfer for transfer in current_transfers}
++            saved_by_name = {
++                transfer.name: transfer for transfer in backup.pool_transfers or []
++            }
++            assert current_by_name.keys() == saved_by_name.keys(), (
++                f"Host backup pools {set(saved_by_name)} do not match restore pools "
++                f"{set(current_by_name)}"
++            )
++            restored_transfers = [
++                replace(
++                    saved,
++                    device_indices=current_by_name[name].device_indices,
++                )
++                for name, saved in saved_by_name.items()
++            ]
++            resolved = self.cache_controller._resolve_device_transfers(
++                restored_transfers or None,
++                kv_device_indices=device_indices,
++                kv_host_indices=backup.host_indices,
++            )
++            assert resolved is not None or not restored_transfers
++
++            operation = CacheOperation(
++                backup.host_indices,
++                device_indices,
++                node_id=-1,
++                pool_transfers=resolved,
++            )
++            load_host, load_device, load_pools = self.cache_controller._move_op_indices(
++                operation
++            )
++            transfers = self.cache_controller._l2_load_transfers(
++                load_host, load_device, load_pools
++            )
++            if (
++                max_tokens is not None
++                and max_tokens > 0
++                and len(transfers) == 1
++                and int(transfers[0].host_indices.numel()) > 0
++            ):
++                transfer = transfers[0]
++                total_tokens = int(transfer.host_indices.numel())
++                page_size = max(1, int(getattr(transfer.host_pool, "page_size", 1)))
++                chunk_size = max(
++                    page_size, ((max_tokens + page_size - 1) // page_size) * page_size
++                )
++                if total_tokens > chunk_size:
++                    req.kv.restore_pending_transfers = transfers
++                    req.kv.restore_submitted_tokens = 0
++                    req.kv.restore_total_tokens = total_tokens
++
++        if req.kv.restore_pending_transfers is not None:
++            transfer = req.kv.restore_pending_transfers[0]
++            total_tokens = req.kv.restore_total_tokens
++            start = req.kv.restore_submitted_tokens
++            if max_tokens is None or max_tokens <= 0:
++                end = total_tokens
++            else:
++                page_size = max(1, int(getattr(transfer.host_pool, "page_size", 1)))
++                chunk_size = max(
++                    page_size, ((max_tokens + page_size - 1) // page_size) * page_size
++                )
++                end = min(start + chunk_size, total_tokens)
++            submit_transfers = [
++                transfer._replace(
++                    host_indices=transfer.host_indices[start:end],
++                    device_indices=transfer.device_indices[start:end],
++                )
++            ]
++            done = end >= total_tokens
++            req.kv.restore_submitted_tokens = end
++        else:
++            submit_transfers = transfers
++            done = True
+ 
+-        operation = CacheOperation(
+-            backup.host_indices,
+-            device_indices,
+-            node_id=-1,
+-            pool_transfers=resolved,
+-        )
+-        load_host, load_device, load_pools = self.cache_controller._move_op_indices(
+-            operation
+-        )
+-        transfers = self.cache_controller._l2_load_transfers(
+-            load_host, load_device, load_pools
+-        )
+-        engine = self.cache_controller.l2_transfer_engine
+         with ExitStack() as placement:
+             if copy_stream is not None:
+                 copy_stream.wait_stream(device_module.current_stream())
+                 placement.enter_context(device_module.stream(copy_stream))
+                 placement.enter_context(engine.on_current_stream())
+             completion = engine.submit_host_to_device(
+-                transfers,
++                submit_transfers,
+                 transfer_layer_id_max=self.cache_controller.transfer_layer_id_max,
+             )
+         self.kv_storage().record_host_transfer(
+-            completion.finish_event, transfers, writes=True
++            completion.finish_event, submit_transfers, writes=True
+         )
+         req.kv.restore_done_event = completion.finish_event
+-        self._pending_restore_backups.append((completion.finish_event, backup))
++        if done:
++            req.kv.restore_pending_transfers = None
++            req.kv.restore_submitted_tokens = 0
++            req.kv.restore_total_tokens = 0
++            self._pending_restore_backups.append((completion.finish_event, backup))
++        return done
+ 
+     def finish_restore_kv_cache(self, req: Req) -> None:
+         """Return the host slots of ``req``'s restore once its copy has finished."""
+diff --git a/test/registered/unit/disaggregation/test_decode_host_restore_chunking.py b/test/registered/unit/disaggregation/test_decode_host_restore_chunking.py
+new file mode 100644
+index 0000000000..a632cebf53
+--- /dev/null
++++ b/test/registered/unit/disaggregation/test_decode_host_restore_chunking.py
+@@ -0,0 +1,241 @@
++import unittest
++from contextlib import nullcontext
++from types import SimpleNamespace
++
++import torch
++
++from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
++from sglang.srt.environ import envs
++from sglang.srt.managers.req import ReqKvInfo, RetractionBackup
++from sglang.srt.mem_cache.common import (
++    discard_kv_cache_backup,
++    start_restore_kv_cache,
++)
++from sglang.srt.mem_cache.l2_transfer import L2Transfer, TransferCompletion
++from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
++from sglang.srt.runtime_context import get_context
++
++
++class _FakeEvent:
++    def __init__(self, ready: bool = True):
++        self.ready = ready
++        self.synced = False
++        self.sync_order = []
++
++    def query(self) -> bool:
++        return self.ready
++
++    def synchronize(self) -> None:
++        self.synced = True
++        self.sync_order.append("sync")
++
++
++class _FakeTransferEngine:
++    def __init__(self):
++        self.submissions: list[tuple[list[int], list[int]]] = []
++        self.events: list[_FakeEvent] = []
++        self.host_to_device_stream = SimpleNamespace(wait_stream=lambda _s: None)
++
++    def on_current_stream(self):
++        return nullcontext()
++
++    def submit_host_to_device(self, transfers, *, transfer_layer_id_max):
++        assert len(transfers) == 1
++        t = transfers[0]
++        self.submissions.append((t.host_indices.tolist(), t.device_indices.tolist()))
++        ev = _FakeEvent(ready=True)
++        self.events.append(ev)
++        return TransferCompletion(
++            start_event=ev, finish_event=ev, timing_enabled=False
++        )
++
++
++class _FakeHostPoolGroup:
++    def __init__(self, order_log: list[str]):
++        self.freed: list[list[int]] = []
++        self.order_log = order_log
++
++    def free(self, host_indices):
++        self.order_log.append("free")
++        self.freed.append(host_indices.tolist())
++
++    def release_transfers(self, pool_transfers):
++        return None
++
++
++class _FakeUnifiedCache:
++    """Minimal harness exercising UnifiedRadixCache.start_restore_kv_cache."""
++
++    def __init__(self, *, page_size: int = 64):
++        self.order_log: list[str] = []
++        self.engine = _FakeTransferEngine()
++        self.recorded_transfers: list[tuple[_FakeEvent, int]] = []
++        self.host_pool = SimpleNamespace(page_size=page_size)
++        self.host_pool_group = _FakeHostPoolGroup(self.order_log)
++        self._pending_restore_backups = []
++        self.cache_controller = SimpleNamespace(
++            l2_transfer_engine=self.engine,
++            transfer_layer_id_max=2,
++            _resolve_device_transfers=lambda transfers, **_kw: transfers,
++            _move_op_indices=lambda op: (op.host_indices, op.device_indices, None),
++            _l2_load_transfers=lambda h, d, _p: [
++                L2Transfer(
++                    host_pool=self.host_pool,
++                    device_pool=object(),
++                    host_indices=h,
++                    device_indices=d,
++                )
++            ],
++        )
++
++    def _retraction_device_transfers(self, req):
++        return req._device_indices, []
++
++    def kv_storage(self):
++        return SimpleNamespace(
++            record_host_transfer=lambda ev, transfers, writes: self.recorded_transfers.append(
++                (ev, int(transfers[0].host_indices.numel()))
++            )
++        )
++
++    def start_restore_kv_cache(self, req, backup, *, copy_stream=None, max_tokens=None):
++        return UnifiedRadixCache.start_restore_kv_cache(
++            self, req, backup, copy_stream=copy_stream, max_tokens=max_tokens
++        )
++
++    def discard_kv_cache_backup(self, backup):
++        return UnifiedRadixCache.discard_kv_cache_backup(self, backup)
++
++    def finish_restore_kv_cache(self, req):
++        return UnifiedRadixCache._finish_restore(self, req.kv)
++
++
++def _make_req(rid: str, num_tokens: int, offset: int = 0):
++    host_idx = torch.arange(offset, offset + num_tokens, dtype=torch.int64)
++    dev_idx = torch.arange(10000 + offset, 10000 + offset + num_tokens, dtype=torch.int64)
++    kv = ReqKvInfo()
++    kv.retraction_backup = RetractionBackup(host_indices=host_idx, copy_events=())
++    return SimpleNamespace(
++        rid=rid,
++        seqlen=num_tokens + 1,
++        kv=kv,
++        _device_indices=dev_idx,
++    )
++
++
++class TestDecodeHostRestoreChunking(unittest.TestCase):
++    def test_chunked_restore_fifo_progression_and_page_alignment(self):
++        cache = _FakeUnifiedCache(page_size=64)
++        req = _make_req("r1", 256)
++
++        # chunk_tokens=100 aligns up to 128 (2 pages of 64) -> 2 chunks total.
++        done1 = start_restore_kv_cache(req, cache, max_tokens=100)
++        self.assertFalse(done1)
++        self.assertIsNotNone(req.kv.retraction_backup)
++        self.assertIsNotNone(req.kv.restore_done_event)
++        self.assertEqual(req.kv.restore_submitted_tokens, 128)
++        self.assertEqual(len(cache._pending_restore_backups), 0)
++        self.assertEqual(len(cache.engine.submissions), 1)
++        self.assertEqual(cache.engine.submissions[0][0], list(range(0, 128)))
++        self.assertEqual(cache.recorded_transfers[0][1], 128)
++
++        done2 = start_restore_kv_cache(req, cache, max_tokens=100)
++        self.assertTrue(done2)
++        self.assertIsNone(req.kv.retraction_backup)
++        self.assertIsNone(req.kv.restore_pending_transfers)
++        self.assertEqual(req.kv.restore_submitted_tokens, 0)
++        self.assertEqual(len(cache._pending_restore_backups), 1)
++        self.assertEqual(cache.engine.submissions[1][0], list(range(128, 256)))
++        self.assertEqual(cache.recorded_transfers[1][1], 128)
++
++    def test_idle_drains_remaining_chunks_in_one_shot(self):
++        cache = _FakeUnifiedCache(page_size=64)
++        req = _make_req("r1", 512)
++
++        # First chunk with budget=128
++        self.assertFalse(start_restore_kv_cache(req, cache, max_tokens=128))
++        self.assertEqual(req.kv.restore_submitted_tokens, 128)
++
++        # Running batch becomes empty -> max_tokens=None drains [128:512] in 1 shot.
++        self.assertTrue(start_restore_kv_cache(req, cache, max_tokens=None))
++        self.assertIsNone(req.kv.retraction_backup)
++        self.assertEqual(len(cache.engine.submissions), 2)
++        self.assertEqual(cache.engine.submissions[1][0], list(range(128, 512)))
++
++    def test_mid_restore_abort_syncs_event_before_freeing_host_pages(self):
++        cache = _FakeUnifiedCache(page_size=64)
++        req = _make_req("r_abort", 512)
++
++        self.assertFalse(start_restore_kv_cache(req, cache, max_tokens=128))
++        ev = req.kv.restore_done_event
++        assert ev is not None
++        # Track strict ordering: synchronize MUST happen before host_pool_group.free
++        ev.sync_order = cache.order_log
++
++        discard_kv_cache_backup(req, cache)
++        self.assertTrue(ev.synced)
++        self.assertEqual(cache.order_log, ["sync", "free"])
++        self.assertIsNone(req.kv.retraction_backup)
++        self.assertIsNone(req.kv.restore_done_event)
++        self.assertIsNone(req.kv.restore_pending_transfers)
++        self.assertEqual(req.kv.restore_submitted_tokens, 0)
++        self.assertEqual(cache.host_pool_group.freed, [list(range(512))])
++
++    def test_admission_guard_blocks_unstarted_and_half_restored_requests(self):
++        cache = _FakeUnifiedCache(page_size=64)
++        req1 = _make_req("r1", 256, offset=0)
++        req2 = _make_req("r2", 256, offset=256)
++
++        sched = SimpleNamespace(
++            waiting_queue=[req1, req2],
++            tree_cache=cache,
++            forward_stream=None,
++            attn_tp_cpu_group=None,
++            attn_cp_cpu_group=None,
++        )
++
++        with (
++            get_context().override_server_args(
++                hicache_io_backend="kernel",
++                disaggregation_decode_host_receive_threshold=0.0,
++            ),
++            envs.SGLANG_DISAGG_HOST_RESTORE_CHUNK_TOKENS.override(128),
++        ):
++            # Step 1 (running batch non-empty): only req1 chunk 1 is submitted.
++            SchedulerDisaggregationDecodeMixin._start_host_restores(
++                sched, running_empty=False
++            )
++            ready = SchedulerDisaggregationDecodeMixin._host_restores_ready(sched)
++            # Even though fake event.query() is True, req1 is mid-chunk and req2
++            # has not started yet -> NEITHER is ready or admissible.
++            self.assertEqual(ready, set())
++            for req in (req1, req2):
++                admissible = req.kv.retraction_backup is None and (
++                    req.kv.restore_done_event is None or id(req) in ready
++                )
++                self.assertFalse(admissible, f"{req.rid} must not be admitted early")
++            # Confirm req2 hasn't even submitted a chunk yet (strict FIFO).
++            self.assertIsNone(req2.kv.restore_done_event)
++
++            # Step 2: req1 finishes its second (final) chunk.
++            SchedulerDisaggregationDecodeMixin._start_host_restores(
++                sched, running_empty=False
++            )
++            ready = SchedulerDisaggregationDecodeMixin._host_restores_ready(sched)
++            self.assertEqual(ready, {id(req1)})
++            # req2 STILL has retraction_backup != None and restore_done_event is None!
++            admissible_r2 = req2.kv.retraction_backup is None and (
++                req2.kv.restore_done_event is None or id(req2) in ready
++            )
++            self.assertFalse(admissible_r2)
++
++            # Step 3: running batch drains -> req2 restores in one shot.
++            SchedulerDisaggregationDecodeMixin._start_host_restores(
++                sched, running_empty=True
++            )
++            ready = SchedulerDisaggregationDecodeMixin._host_restores_ready(sched)
++            self.assertEqual(ready, {id(req1), id(req2)})
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+
