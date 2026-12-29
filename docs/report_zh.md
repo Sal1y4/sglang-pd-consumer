@@ -2,10 +2,10 @@
 
 ## 环境与方法
 
-- **硬件**：Vast.ai 4×RTX 3090（PCIe 4.0 x16，每卡 D2H 约 22.4–23.3 GB/s、H2D 约 24.7–25.3 GB/s，卡间 `can_device_access_peer` 全为 `False`，PyTorch 单流跨卡 staged 拷贝实测 **11.3 GB/s**）。开发、功能验证与碎片打包微基准在本地单张 RTX 5070（WSL2，PCIe D2H 38.9 / H2D 54.9 GB/s）完成。
-- **软件**：SGLang 1.0.0，Mooncake TransferEngine 0.3.14（TCP），NIXL 1.6.0。
-- **模型**：Qwen3-4B（主实验），Qwen3-8B + FP8 KV（附加组）。
-- **负载**：`bench_serving` 随机数据集（`--random-input-len 4096 --random-output-len 512 --random-range-ratio 0.125`），实际输入在 **512–4096 token 均匀分布（均值 ~2350）**，输出在 **64–512 token 均匀分布（均值 ~290）**，泊松到达。长短 prompt 混合会放大不分离部署下 prefill 对 decode 的阻塞。请求速率按实测单卡饱和吞吐 C（1.67 req/s）取 0.4C、0.7C、0.9C 再乘以卡数，每个点 150 请求 × 2 种子。
+- **硬件**：Vast.ai 4×RTX 3090（PCIe 4.0 x16，每卡 D2H 约 22.4–23.3 GB/s、H2D 约 24.7–25.3 GB/s，卡间 `can_device_access_peer` 全为 `False`，PyTorch 单流跨卡 staged 拷贝实测 **11.3 GB/s**）。开发、功能验证、微基准与单卡端到端趋势验证在本地单张 RTX 5070（WSL2，PCIe D2H 38.9 / H2D 54.9 GB/s）完成。无 NVLink/P2P/RDMA 的数据中心卡（如 L40S/L4/A10）**预期适用，但尚未在对应硬件上实测验证**。
+- **软件**：4×3090 压测基线为 SGLang 1.0.0、Mooncake TransferEngine 0.3.14（TCP）、NIXL 1.6.0；Host-First PD 与上游 PR 基于最新 SGLang `main`。
+- **模型**：Qwen3-4B（4×3090 主实验），Qwen3-8B + FP8 KV（2 卡附加组），Qwen3-0.6B（单卡 5070 功能与趋势验证）。
+- **负载**：4×3090 使用 `bench_serving` 随机数据集（`--random-input-len 4096 --random-output-len 512 --random-range-ratio 0.125`），实际输入在 **512–4096 token 均匀分布（均值 ~2350）**，输出在 **64–512 token 均匀分布（均值 ~290）**，泊松到达。长短 prompt 混合会放大不分离部署下 prefill 对 decode 的阻塞。请求速率按实测单卡饱和吞吐 C（1.67 req/s）取 0.4C、0.7C、0.9C 再乘以卡数，每个点 150 请求 × 2 种子。
 - **SLO 与 Goodput**：默认基准为 `TTFT ≤ 1 s` 且 `TPOT ≤ 30 ms`（TPOT 为单请求平均 ITL），同时通过 [slo_sweep.py](../pd_bench/slo_sweep.py) 扫描 `TTFT ∈ {1s, 2s}` × `TPOT ∈ {15, 20, 25, 30} ms` 多档交互式 SLO。
 - **公平对比**：真双卡验证确认 decode overlap 调度无崩溃，所有 4×3090 压测均保留相同调度器开关；不分离基线主动补充 `--enable-mixed-chunk`（chunk 512）以消除默认不交错偏置；两种部署共用同一路由器 `pd_bench/router.py`。
 
@@ -85,33 +85,59 @@ PD 比不分离多出来的 TTFT（中位数，ms）：
 
 ---
 
-## 结果 5：基于 SGLang `main` 的 Host-First PD 演进（RTX 5070 验证）
+## 结果 5：基于 SGLang `main` 的 Host-First PD 演进（RTX 5070 实测）
 
-![Host-First One-Hop Direct Write and Chunked Restore](figures/hostfirst_direct_write_5070.png)
+![Host-First 3-Trial Microbenchmark and Single-GPU E2E](figures/hostfirst_direct_write_5070.png)
 
-在无 P2P/RDMA 的消费卡场景下，KV 传输天然必经主机内存；进一步把解码端主机内存升级为正式的 KV 接收层（Host-First PD），在预填充排队期间不占 Decode GPU 显存，并消除中转 slab 拷贝：
+在无 P2P/RDMA 的消费卡场景下，KV 传输天然必经主机内存；进一步探索把解码端主机内存升级为正式的 KV 接收层（Host-First PD），在预填充排队期间不占 Decode GPU 显存，并省去中转 slab 的额外拷贝。**需要明确说明的代价**：KV 先写入 Decode 主机内存后，在真正参与 decode attention 之前仍需执行一次 H2D 还原拷贝回显存。
 
-1. **Mooncake `tv2` 双目标注册与 Host Abort 泄漏修复**：
-   - 在严格保持 `tv1` 冻结（`test_disaggregation_wire.py` 110 项全通过）的前提下新增 `mooncake/wire/v2.py`，双注册 GPU KV 与 Host KV 缓冲区，按请求 `KVTransferDestination` 选址；旧 `tv1` prefill 自动回退 `DEVICE`，缺失目标区间显式抛 `ValueError`（杜绝 `rebootstrap` 将 device page id 静默写进 host 基址）。
-   - 修复部分 `send_metadata` publish / 传输失败后不回 ACK 导致的 host 页永久泄漏（记录已尝试 peer、HOST 强制 `force_arm=True`、`_do_release` 清理延迟追踪器），6 项定向单测验证零泄漏。
-2. **同机 `P GPU → D Shared Host Pool` 一跳直写**：
-   - Decode 侧 `ShmHostTensorAllocator` 通过 Unix socket `SCM_RIGHTS` 导出 `memfd`，Prefill 侧 `mmap` 后执行 `cudaHostRegisterMapped` + `cudaHostGetDevicePointer`（显式区分 `host_ptr` 与 `dev_ptr`，兼容 WSL2/WDDM UVA 映射）。
-   - 混合分发：`<64 KiB` 走 2D tile 并行 Triton `.cs` UVA 写核（复用锁页元数据缓冲），`≥64 KiB` 走硬件 Copy Engine `cudaMemcpyAsync` D2H；保留 2-hop slab 回退与超时隔离。
-   - **RTX 5070 128 MiB 离散块实测（[bench_hostfirst_direct.py](../pd_bench/bench_hostfirst_direct.py)）**：
+### 5.1 上游 PR（均已提交，尚未合并）
 
-| 块大小（128 MiB 总载荷） | 2-Hop Slab 带宽 | 一跳直写带宽 | 加速比 | 字节校验 |
-|---|---|---|---|---|
-| 2 KiB（65,536 块） | 1.06 GB/s | **11.82 GB/s** | **11.17×** | 100% 精确 |
-| 4 KiB（32,768 块） | 1.92 GB/s | **14.85 GB/s** | **7.73×** | 100% 精确 |
-| 64 KiB（2,048 块） | 7.40 GB/s | **14.50 GB/s** | **1.96×** | 100% 精确 |
-| 128 KiB（1,024 块） | 8.13 GB/s | **21.17 GB/s** | **2.60×** | 100% 精确 |
-| 4 MiB（32 块） | 9.89 GB/s | **36.54 GB/s** | **3.69×**（94% PCIe 上限） | 100% 精确 |
+1. **PR #62633（已提交，[sgl-project/sglang#62633](https://github.com/sgl-project/sglang/pull/62633)，补丁 `patches/01-*`）**：
+   - 修复小主机内存 / cgroup 容器下自动选择 `host_pool` 作为 decode retraction backup 导致启动失败的问题。
+   - 经多轮复审与 Gloo 双进程验证，当预算不足或 cgroup 不可读时，所有 rank 通过 `all_reduce_launch_ranks` 一致降级为 **`none`**（避免静默落回无界 `cpu_tensor` 触发主机 OOM），并精确核算 MHA/非对称大页/draft 池映射长度与二次采样波动。
+   - 验证：`pytest test/registered/kv_cache/test_hicache_auto_size.py` **15/15 通过**。
+2. **PR #62634（已提交，[sgl-project/sglang#62634](https://github.com/sgl-project/sglang/pull/62634)，补丁 `patches/02-*`）**：
+   - **社区前置工作说明**：SGLang 社区此前已有 Mooncake host destination 草案 [#45990](https://github.com/sgl-project/sglang/pull/45990)（因超时被 stale bot 关闭、未合并）以及 NIXL 后端的 [#51559](https://github.com/sgl-project/sglang/pull/51559)（在审），本工作并非“首创”，而是在最新 `main` 的 `wire/v2` 与 deferred-release 架构上补齐完整的 Mooncake 协议支持与生命周期安全。
+   - 在严格保持 `tv1` 冻结的前提下新增 `mooncake/wire/v2.py`，双注册 GPU KV 与 Host KV 缓冲区，按请求 `KVTransferDestination` 选址；旧 `tv1` prefill、异构 TP、SWA/state 池或关闭 deferred-release 时自动回退 `DEVICE`（并保留 `AscendKVManager` 兼容），禁止静默写错目标。
+   - 修复部分 `send_metadata` publish / 传输失败后导致的 host 页永久泄漏（按已成功发布的 `prefill_rank` 集合核对 ACK，`_rebind()` 重置追踪器，HOST 路径强制 `force_arm=True` 并在 `_do_release` 清理延迟追踪器）。
+   - 验证：新增 **9** 项定向单测（`test_mooncake_host_destination.py`），核心 3 套件 **148/148** 通过（+ `test_mooncake_transfer_batching.py` 24 + `test_disaggregation_wire.py` 115），完整 7 个 disaggregation 相关套件（含 deferred release / connection pool / Ascend）**204/204** 通过。
 
-3. **有界分块 Restore（`SGLANG_DISAGG_HOST_RESTORE_CHUNK_TOKENS=1024`）与 Admission 守卫**：
-   - 活跃 decode 期间按 FIFO 每次仅提交不超过 `chunk_tokens`（页对齐，跨 TP/CP rank 确定性一致）的 H2D 块，decode 空闲时一次性全量恢复；保持 `retraction_backup` 非空直至末块提交以防止未启动或半恢复请求被误入批，abort 时先同步最后一块事件再释放 host 页。
-   - **真实双进程 SGLang 1P1D 端到端校验（RTX 5070，Qwen3-0.6B，`threshold=0` + `SGLANG_HOSTSTAGE_VERIFY=1`）**：
-     - `page_size=64` 与 `page_size=1` 下，17–8192 token 串行 **8/8 与 colocated 基线逐 token 一致**，日志确认命中一跳直写且零 CRC 错配。
-     - 450-token 活跃 decode 流中并发注入 8192-token 请求（注：单卡双进程含 prefill 共卡干扰，仅验证机制与尖峰趋势）：`chunk=0` 最大 ITL **23.31 ms**，`chunk=1024` 降至 **15.31 ms（-34.3%）**，输出逐 token 一致且后续请求验证零 host 池泄漏。
+### 5.2 同机 `P GPU → D Shared Host Pool` 一跳直写（3 轮微基准）
+
+- **默认关闭**：`SGLANG_HOSTSTAGE_DIRECT` 默认为 **`0`**（不改变原有 `hoststage` 行为），设 `SGLANG_HOSTSTAGE_DIRECT=1` 开启。Decode 侧 `ShmHostTensorAllocator` 通过 Unix socket `SCM_RIGHTS` 导出 `memfd`，Prefill 侧 `mmap` 后执行 `cudaHostRegisterMapped` + `cudaHostGetDevicePointer`（兼容 WSL2/WDDM UVA 映射）直接写入对端 host 池；保留 2-hop slab 回退与超时隔离。
+- **UVA vs DMA 交叉点与前期两次运行差异解释**：
+  - 前期单次测试中曾出现 4 MiB 为 `18.24 vs 36.54 GB/s`、64 KiB 为 `18.29 vs 14.50 GB/s` 的差异，原因正是分发阈值不同：纯 Triton UVA 核在 64–128 KiB 稳定达到 ~18.2–18.4 GB/s，但在 4 MiB 处受限于 SM UVA 写吞吐停在 ~21.6 GB/s；硬件 Copy Engine `cudaMemcpyAsync` D2H 在 64–128 KiB 仍受 launch/映射开销拖累（中位 7.12 / 12.82 GB/s 且波动大），到 4 MiB 才跃升至 **34.3–34.8 GB/s**。因此当前实现将混合分发阈值设为 **`256 KiB`**（`SGLANG_HOSTSTAGE_DIRECT_DMA_KB=256`，`<256 KiB` 走 Triton UVA，`≥256 KiB` 走 Copy Engine DMA）。
+- **RTX 5070 3 轮 128 MiB 离散块实测**（同一载荷、同脚本 [bench_hostfirst_direct.py](../pd_bench/bench_hostfirst_direct.py)，原始数据见 [results/rtx5070/microbench_direct_vs_pack.json](../results/rtx5070/microbench_direct_vs_pack.json)，所有路径均通过 100% 字节级校验）：
+
+| 块大小（128 MiB） | Slab 逐块 (`→Host`) | Slab 逐块 (`→GPU`) | **Slab+Pack (`→GPU`)** | Direct UVA (`→Host*`) | Direct DMA (`→Host*`) | **Direct 混合 256K (`→Host*`)** |
+|---|---|---|---|---|---|---|
+| 2 KiB（65,536 块） | 0.33 (0.27–0.34) | 0.18 (0.17–0.21) | **3.89 (3.56–6.99)** | 10.92 (10.85–11.12) | 0.39 (0.34–0.43) | **10.92 (10.85–11.12)** |
+| 4 KiB（32,768 块） | 0.69 (0.62–0.81) | 0.36 (0.21–0.39) | **10.92 (10.29–11.46)** | 12.04 (11.55–12.47) | 0.67 (0.64–0.69) | **12.04 (11.55–12.47)** |
+| 64 KiB（2,048 块） | 4.32 (4.23–4.96) | 2.70 (1.82–3.38) | **15.48 (15.19–15.70)** | 18.18 (18.07–18.21) | 7.12 (4.99–12.56) | **18.18 (18.07–18.21)** |
+| 128 KiB（1,024 块） | 5.58 (4.92–6.65) | 5.34 (4.73–7.06) | **16.09 (12.57–16.18)** | 18.35 (18.08–18.47) | 12.82 (11.43–20.13) | **18.35 (18.08–18.47)** |
+| 4 MiB（32 块） | 10.32 (10.04–10.49) | 17.58 (17.38–17.73) | **17.49 (17.48–17.79)** | 21.62 (16.75–21.89) | 34.33 (34.27–34.53) | **34.33 (34.27–34.53)** |
+
+- **测试条件与 H2D 还原代价说明**：
+  - `Slab+Pack (→GPU)` 已经把数据完整搬入对端 **GPU 显存**（在 4 KiB 即可达 10.92 GB/s，64–128 KiB 达 15.5–16.1 GB/s）；`Direct (→Host*)` 仅写入对端 **Host 内存池**，解码前仍需把 KV 从 Host 拷回 Decode GPU。
+  - 同脚本测得 128 MiB 连续 `ShmHostTensorAllocator` 缓冲区通过 PyTorch `.copy_()` 拷回 GPU 的中位带宽为 **9.76 GB/s**（`9.75–11.45`，因 PyTorch 未将 `cudaHostRegister` 的 mmap 内存识别为 `is_pinned()`；CUDA 原生锁页/JIT 路径可达 ~46–54 GB/s）。
+
+### 5.3 有界分块 Restore 与 RTX 5070 三配置 × 3 种子端到端实验
+
+- **机制与功能验证**：通过 `SGLANG_DISAGG_HOST_RESTORE_CHUNK_TOKENS=1024` 在活跃 decode 期间按 FIFO 分块还原（空闲时一次性还原），并保持 `retraction_backup` 非空直至末块提交以防止半恢复请求提前入批、abort 时先同步事件再释放 host 页。真实双进程 1P1D（`Qwen3-0.6B`，`page_size=64` 与 `page_size=1`）下串行 **8/8 与 colocated 基线逐 token 一致**，零 CRC 错配、零 host 池泄漏。
+- **关于并发 8192-token ITL 尖峰**：早期单卡 5070 两组对照中，一组测得最大 ITL `23.31 → 15.31 ms`，另一组测得 `16.78 → 16.64 ms`（几乎无差别），受单卡 P+D 争抢影响方差大，因此**本报告不宣称分块还原已证实降低 ITL 尖峰**，仅确认输出一致与零泄漏。
+- **单卡 5070 三配置 × 3 种子端到端对比**（脚本 [bench_e2e_3way_5070.py](../pd_bench/bench_e2e_3way_5070.py)，`Qwen3-0.6B`，`page_size=1`，`context_length=4096`，`hicache_size=2`，`--disable-decode-cuda-graph --disable-overlap-schedule`，泊松到达 2.0 req/s，每轮 24 请求，输入 512–2048 / 输出 64–192 token，全部 9 轮 216/216 请求成功；原始逐请求 JSONL 与汇总见 [results/rtx5070/e2e_1p1d_3way/summary.json](../results/rtx5070/e2e_1p1d_3way/summary.json)）：
+
+| 配置（中位数，括号内为 3 seeds 范围） | TTFT p50 (ms) | TTFT p99 (ms) | TPOT p50 (ms) | TPOT p99 (ms) | Max ITL (ms) | Goodput `2s/30ms` (rps) |
+|---|---|---|---|---|---|---|
+| `hoststage_unpacked` (`pack=0`) | 151.4 (138.4–170.1) | 342.2 (302.7–1096.5) | 27.65 (26.70–27.68) | 28.76 (28.26–33.33) | 90.9 (66.7–427.1) | 1.36 (1.29–1.48) |
+| `hoststage_pack` (`pack=auto`) | **136.0** (133.2–141.8) | 236.6 (192.4–441.9) | 26.32 (26.13–26.76) | 29.02 (27.19–30.37) | 125.2 (51.5–136.0) | 1.43 (1.24–1.49) |
+| `hostfirst_direct` (`direct=1, chunk=1024`) | 143.2 (137.0–177.9) | **204.9** (203.6–340.8) | **23.86** (21.99–26.67) | **25.49** (23.23–29.02) | **61.3** (59.9–192.7) | **1.46** (1.36–1.55) |
+
+- **单卡趋势解读与边界**：
+  1. `hoststage_pack` 相比 `hoststage_unpacked` 在 TTFT p50（`-15.4 ms`）、TTFT p99（消除 seed 1 的 `1096.5 ms` 尾延迟）与最大 ITL 上界（`427.1 → 136.0 ms`）均有改善。
+  2. `hostfirst_direct` 的 TTFT p50 比 `hoststage_pack` 略高 **+7.2 ms**（`143.2 vs 136.0 ms`），直接体现了 KV 落主机后再做 H2D 还原的代价；同时 3 颗 seed 的 TTFT p99、TPOT p50/p99 与 `2s/30ms` Goodput 均略有占优（按 seed 配对：`1.46/1.43/1.36`、`1.36/1.24/1.29`、`1.55/1.49/1.48`），但 seed 1 的 Max ITL 仍有 `192.7 ms`。
+  3. **严格声明**：本组实验为单张 RTX 5070 上 P/D 共卡且关闭 CUDA Graph 与 overlap（因此所有配置 TPOT 均在 22–28 ms，更严的 `1s/20ms` 档三者 Goodput 均为 0），仅能用于端到端功能验证与单卡趋势参考，**不能等同于多卡生产吞吐结论**。
 
 ---
 
@@ -120,5 +146,5 @@ PD 比不分离多出来的 TTFT（中位数，ms）：
 - **Mooncake TCP / SHM**：默认切片过小导致同机仅 ~1 GB/s；`MC_FORCE_SHM` 面向 host memory segment 而非 GPU KV pool，启用后所有发送立即失败。
 - **NIXL / UCX**：同卡默认 UCX 并发触发 illegal memory access；容器内默认初始化超 60 s；`UCX_TLS=sm` 因共享内存传输不支持 NIXL 要求的对端错误处理而无法建链。
 - **Decode Overlap + CUDA Graph 竞态（F7）**：同卡 P/D 共享 GPU 时，overlap 调度 + CUDA graph + 快速 KV 到达触发 `illegal memory access`；在 4×3090 真双卡（P=GPU0, D=GPU1）上未复现。
-- **小内存/cgroup 容器 Decode 启动失败（F2，已修复见 `patches/01-*`）**：decode 自动选择 `host_pool` 作为 retraction backup 时固定预留 10 GiB 主机内存，在预算不足容器内启动即报错；已实现多 rank 一致性预算探测并在仅用于 retraction 的自动路径下降级为 `cpu_tensor` + warning（7/7 单测通过）。
+- **小内存/cgroup 容器 Decode 启动失败（F2，PR #62633 已提交，见 `patches/01-*`）**：decode 自动选择 `host_pool` 作为 retraction backup 时在预算不足或 cgroup 不可读容器内启动即报错；已实现多 rank 一致性预算探测并在仅用于 retraction 的自动路径下降级为 `none` + warning（15/15 单测通过）。
 - **租机工程细节**：`python-build-standalone` 缺少 `os.memfd_create`（改为 libc 调用并优先 `/dev/shm`）；`bench_serving` 随机数据集离线需预下载 ShareGPT；探针增加 error/abort 帧检测避免将失败请求误计为极快首 token。

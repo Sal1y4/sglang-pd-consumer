@@ -4,7 +4,7 @@ Reads per-request raw JSONL files (for ITL CDFs) and aggregate metrics from the
 4xRTX 3090 results directory, writing crisp PNG charts to docs/figures/.
 
     uv run --offline --with matplotlib --with numpy python pd_bench/plot_results.py \
-        --raw-dir /home/yanf-wu/oss-check/rental_results2/results \
+        --raw-dir results/4x3090 \
         --out-dir docs/figures
 """
 
@@ -352,74 +352,133 @@ def plot_itl_cdf_and_xpyd(raw_dir: str, out_dir: str):
     plt.close(fig)
 
 
-def plot_hostfirst_5070(out_dir):
-    """Fig 4: Host-First PD one-hop direct write bandwidth + chunked restore ITL spike (RTX 5070)."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.4), gridspec_kw={"width_ratios": [1.35, 1.0]})
+def plot_hostfirst_5070(out_dir: str, rtx5070_dir: str = "results/rtx5070"):
+    """Fig 4: Host-First PD 3-trial microbenchmark + 3-way x 3-seed single-GPU 5070 E2E."""
+    micro_path = os.path.join(rtx5070_dir, "microbench_direct_vs_pack.json")
+    e2e_path = os.path.join(rtx5070_dir, "e2e_1p1d_3way", "summary.json")
+    with open(micro_path) as fh:
+        micro = json.load(fh)
+    with open(e2e_path) as fh:
+        e2e = json.load(fh)
 
-    # Panel A: 128 MiB scattered transfer bandwidth (bench_hostfirst_direct.py on RTX 5070)
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(13.2, 4.7), dpi=200, gridspec_kw={"width_ratios": [1.35, 1.0]}
+    )
+
+    # Panel A: 3-trial 128 MiB scattered bandwidth (median + min/max error bars)
+    blk_keys = ["2KiB", "4KiB", "64KiB", "128KiB", "4096KiB"]
     labels = ["2 KiB\n(64K blks)", "4 KiB\n(32K blks)", "64 KiB\n(2K blks)", "128 KiB\n(1K blks)", "4 MiB\n(32 blks)"]
-    slab_bw = [1.06, 1.92, 7.40, 8.13, 9.89]
-    direct_bw = [11.82, 14.85, 14.50, 21.17, 36.54]
+
+    def _med_err(series_keys):
+        meds, lo, hi = [], [], []
+        for bk, sk in zip(blk_keys, series_keys):
+            d = micro["blocks"][bk][sk]
+            m = d["median"]
+            meds.append(m)
+            lo.append(max(0.0, m - d["min"]))
+            hi.append(max(0.0, d["max"] - m))
+        return np.array(meds), np.array([lo, hi])
+
+    unp_h, unp_h_err = _med_err(["slab_unpacked_to_host"] * 5)
+    pack_g, pack_g_err = _med_err(["slab_pack_auto_to_gpu"] * 5)
+    # Hybrid 256 KiB dispatch: Triton UVA for <=128 KiB, Copy-Engine DMA for 4 MiB
+    dir_h, dir_h_err = _med_err(
+        ["direct_triton_uva_to_host"] * 4 + ["direct_dma_to_host"]
+    )
+
     x = np.arange(len(labels))
-    w = 0.36
+    w = 0.27
+    kw_err = dict(capsize=2.5, elinewidth=1.0, ecolor=C_DARK)
 
-    b1 = ax1.bar(x - w / 2, slab_bw, width=w, color=C_GRAY, label="2-Hop Host-Staged Slab (D2H→SHM→H2D)")
-    b2 = ax1.bar(x + w / 2, direct_bw, width=w, color=C_BLUE, label="One-Hop Direct Write (P GPU → D Shared Host Pool)")
-    ax1.axhline(38.9, color=C_ORANGE, ls="--", lw=1.3, label="RTX 5070 PCIe D2H Ceiling (38.9 GB/s)")
+    b1 = ax1.bar(
+        x - w, unp_h, width=w, yerr=unp_h_err, error_kw=kw_err,
+        color=C_GRAY, label="2-Hop Slab Unpacked (→Host)",
+    )
+    b2 = ax1.bar(
+        x, pack_g, width=w, yerr=pack_g_err, error_kw=kw_err,
+        color=C_AMBER, label="2-Hop Slab + Pack (→GPU)",
+    )
+    b3 = ax1.bar(
+        x + w, dir_h, width=w, yerr=dir_h_err, error_kw=kw_err,
+        color=C_BLUE, label="One-Hop Direct Hybrid (→Host*)",
+    )
+    ax1.axhline(38.9, color=C_RED, ls="--", lw=1.2, alpha=0.8, label="RTX 5070 PCIe D2H Ceiling (38.9 GB/s)")
 
-    for b, v in zip(b1, slab_bw):
-        ax1.text(b.get_x() + b.get_width() / 2, v + 0.6, f"{v:.2f}", ha="center", va="bottom", fontsize=8)
-    for b, v, vs in zip(b2, direct_bw, slab_bw):
-        y_off = 3.2 if v > 35 else 0.7
-        ax1.text(b.get_x() + b.get_width() / 2, v + y_off, f"{v:.2f}\n({v/vs:.1f}x)",
-                 ha="center", va="bottom", fontsize=8, fontweight="bold", color=C_BLUE)
+    for b, v, hi in zip(b2, pack_g, pack_g_err[1]):
+        ax1.text(b.get_x() + b.get_width() / 2, v + hi + 0.5, f"{v:.1f}",
+                 ha="center", va="bottom", fontsize=7.6, color="#92400E")
+    for b, v, hi in zip(b3, dir_h, dir_h_err[1]):
+        ax1.text(b.get_x() + b.get_width() / 2, v + hi + 0.5, f"{v:.1f}",
+                 ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=C_BLUE)
 
     ax1.set_xticks(x)
-    ax1.set_xticklabels(labels, fontsize=8.8)
-    ax1.set_ylabel("Effective Bandwidth (GB/s, 128 MiB payload)")
-    ax1.set_ylim(0, 48.0)
-    ax1.set_title("(a) One-Hop Direct Write vs 2-Hop Slab (Scattered Blocks)")
-    ax1.legend(loc="upper left", fontsize=8.0)
+    ax1.set_xticklabels(labels, fontsize=8.6)
+    ax1.set_ylabel("Effective Bandwidth (GB/s, 3-trial median & range)")
+    ax1.set_ylim(0, 44.0)
+    ax1.set_title("(a) 128 MiB Scattered Transfer (→Host* still needs H2D restore)")
+    ax1.legend(loc="upper left", fontsize=7.7)
 
-    # Panel B: Active-decode ITL during 8192-tok Host-First restore (live 1P1D Qwen3-0.6B, 5070)
-    modes = ["One-Shot Restore\n(chunk = 0)", "Bounded Chunked\n(chunk = 1024)"]
-    p50_ms = [3.56, 3.68]
-    max_ms = [23.31, 15.31]
-    bx = np.arange(len(modes))
-    w2 = 0.32
+    # Panel B: 3-way x 3-seed single-GPU 5070 1P1D E2E (median + min/max across seeds 1-3)
+    cfgs = [
+        ("hoststage_unpacked", "Unpacked\n(pack=0)", C_GRAY),
+        ("hoststage_pack", "Slab+Pack\n(pack=auto)", C_AMBER),
+        ("hostfirst_direct", "Host-First\n(direct+1024)", C_BLUE),
+    ]
+    metrics = [
+        ("ttft_p50_ms", "TTFT p50"),
+        ("ttft_p99_ms", "TTFT p99"),
+        ("tpot_p50_ms", "TPOT p50"),
+        ("max_itl_ms", "Max ITL"),
+    ]
+    mx = np.arange(len(metrics))
+    w2 = 0.26
+    for idx, (cname, clabel, color) in enumerate(cfgs):
+        agg = e2e["configs"][cname]["aggregate"]
+        meds = [agg[m]["median"] for m, _ in metrics]
+        lo = [max(0.0, agg[m]["median"] - agg[m]["min"]) for m, _ in metrics]
+        hi = [max(0.0, agg[m]["max"] - agg[m]["median"]) for m, _ in metrics]
+        pos = mx + (idx - 1) * w2
+        bars = ax2.bar(
+            pos, meds, width=w2, yerr=[lo, hi],
+            error_kw=dict(capsize=2.2, elinewidth=0.9, ecolor=C_DARK),
+            color=color, label=clabel.replace("\n", " "),
+        )
+        for b, m in zip(bars, meds):
+            ax2.text(
+                b.get_x() + b.get_width() / 2, m + 8.0,
+                f"{m:.0f}" if m >= 50 else f"{m:.1f}",
+                ha="center", va="bottom", fontsize=7.4, color=C_DARK,
+                fontweight="bold" if idx == 2 else "normal",
+                bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.88),
+                zorder=6,
+            )
 
-    m1 = ax2.bar(bx - w2 / 2, p50_ms, width=w2, color="#93C5FD", edgecolor=C_BLUE, lw=0.8, label="Active Decode ITL p50 (ms)")
-    m2 = ax2.bar(bx + w2 / 2, max_ms, width=w2, color=C_RED, alpha=0.85, label="Active Decode ITL Max Spike (ms)")
+    ax2.set_xticks(mx)
+    ax2.set_xticklabels([lbl for _, lbl in metrics], fontsize=8.8)
+    ax2.set_ylabel("Latency (ms, 3-seed median & min–max)")
+    ax2.set_ylim(0, 560)
+    ax2.set_title("(b) Single-GPU 1P1D E2E Trend (Qwen3-0.6B, 3 seeds)")
+    ax2.legend(loc="upper right", fontsize=7.8)
 
-    for b, v in zip(m1, p50_ms):
-        ax2.text(b.get_x() + b.get_width() / 2, v + 0.4, f"{v:.2f} ms", ha="center", va="bottom", fontsize=8.5)
-    for b, v in zip(m2, max_ms):
-        ax2.text(b.get_x() + b.get_width() / 2, v + 0.4, f"{v:.2f} ms", ha="center", va="bottom",
-                 fontsize=8.8, fontweight="bold", color=C_RED)
-
-    ax2.annotate("-34.3% max ITL spike\n(live 1P1D, 8192-tok restore)",
-                 xy=(1 + w2 / 2, 17.4), xytext=(0.48, 22.0),
-                 arrowprops=dict(arrowstyle="->", color=C_GREEN, lw=1.3),
-                 fontsize=8.3, fontweight="bold", color=C_GREEN,
-                 bbox=dict(boxstyle="round,pad=0.25", fc="#ECFDF5", ec=C_GREEN, lw=0.7))
-
-    ax2.set_xticks(bx)
-    ax2.set_xticklabels(modes, fontsize=9)
-    ax2.set_ylabel("Active Decode ITL (ms)")
-    ax2.set_ylim(0, 32.0)
-    ax2.set_title("(b) 8192-Tok Host Restore ITL Spike (Live 1P1D)")
-    ax2.legend(loc="upper left", fontsize=8.0)
-
-    fig.suptitle("Host-First PD on SGLang main: One-Hop Direct Write & Bounded Chunked Restore (RTX 5070)",
-                 fontsize=12.5, fontweight="bold", y=0.99)
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    fig.suptitle(
+        "RTX 5070 Host-First PD: 3-Trial Microbenchmark & 3-Way Single-GPU E2E (All Trials Kept)",
+        fontsize=12.2, fontweight="bold", y=0.98,
+    )
+    fig.text(
+        0.5, 0.012,
+        "Note: Panel (b) runs P & D on 1 GPU (trend only, not multi-GPU throughput); "
+        "unpacked seed 1 TTFT p99 = 1097 ms (error bar clipped at 560 ms).",
+        ha="center", va="bottom", fontsize=8.0, color=C_GRAY,
+    )
+    fig.tight_layout(rect=[0, 0.04, 1, 0.94])
     fig.savefig(os.path.join(out_dir, "hostfirst_direct_write_5070.png"))
     plt.close(fig)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--raw-dir", default="/home/yanf-wu/oss-check/rental_results2/results")
+    ap.add_argument("--raw-dir", default="results/4x3090")
+    ap.add_argument("--rtx5070-dir", default="results/rtx5070")
     ap.add_argument("--out-dir", default="docs/figures")
     a = ap.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
@@ -427,7 +486,7 @@ def main():
     plot_kv_transfer(a.out_dir)
     plot_slo_goodput(a.raw_dir, a.out_dir)
     plot_itl_cdf_and_xpyd(a.raw_dir, a.out_dir)
-    plot_hostfirst_5070(a.out_dir)
+    plot_hostfirst_5070(a.out_dir, a.rtx5070_dir)
     print(f"Wrote 4 figures to {a.out_dir}")
 
 

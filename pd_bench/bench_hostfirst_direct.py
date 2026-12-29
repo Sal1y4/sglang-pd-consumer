@@ -1,17 +1,31 @@
-"""2-process GPU correctness + bandwidth test for HostStagedTransferEngine:
-verifies both one-hop direct write into a peer ShmHostTensorAllocator host pool
-and double-buffered slab fallback to a peer GPU buffer.
+"""2-process GPU correctness + 3-trial bandwidth benchmark for HostStagedTransferEngine:
+compares:
+  1. 2-hop slab unpacked (pack=0, GPU -> peer HostPool)
+  2. 2-hop slab unpacked (pack=0, GPU -> peer GPU)
+  3. 2-hop slab + Triton gather/scatter pack (pack=auto, GPU -> peer GPU)
+  4. Host-First one-hop direct (GPU -> peer ShmHostTensorAllocator HostPool,
+     measuring both Triton UVA and Copy-Engine DMA around the 64/128 KiB crossover)
+  5. Subsequent H2D restore cost (HostPool -> GPU, single contiguous & scattered)
+
+Saves all raw per-trial measurements to JSON (no tokens/PII) and prints medians + spread.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import multiprocessing as mp
+import os
+import statistics
 import time
+from pathlib import Path
 
 import torch
 
 
 def _receiver(q_out, q_in, host_bytes: int, dev_bytes: int):
+    # Ensure receiver exports ShmHostTensorAllocator regions for one-hop direct bench
+    os.environ["SGLANG_HOSTSTAGE_DIRECT"] = "1"
     from sglang.srt.distributed.device_communicators.host_staged_transfer_engine import (
         HostStagedTransferEngine,
     )
@@ -45,15 +59,72 @@ def _receiver(q_out, q_in, host_bytes: int, dev_bytes: int):
         elif cmd[0] == "read_dev":
             _, off, n = cmd
             q_out.put(dev_buf[off : off + n].cpu())
+        elif cmd[0] == "bench_h2d_restore":
+            _, total, bs, trials = cmd
+            # Measure realistic decode H2D restore cost (pinned host_buf -> dev_buf)
+            # using single contiguous copy (contiguous pages) and per-block copy.
+            src_slice = host_buf[:total]
+            dst_slice = dev_buf[:total]
+            # Warmup contiguous
+            dst_slice.copy_(src_slice, non_blocking=True)
+            torch.cuda.synchronize()
+            contig_bws = []
+            for _ in range(trials):
+                t0 = time.perf_counter()
+                for _ in range(5):
+                    dst_slice.copy_(src_slice, non_blocking=True)
+                torch.cuda.synchronize()
+                dt = (time.perf_counter() - t0) / 5
+                contig_bws.append(total / dt / 1e9)
+            q_out.put({"contiguous_gbps": contig_bws})
+
+
+def _time_transfer(eng, sid, srcs, dsts, lens, *, iters: int = 3) -> float:
+    assert eng.batch_transfer_sync(sid, srcs, dsts, lens) == 0  # warmup
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        assert eng.batch_transfer_sync(sid, srcs, dsts, lens) == 0
+    return (time.perf_counter() - t0) / iters
+
+
+def _summarize(values: list[float]) -> dict:
+    return {
+        "trials": [round(v, 3) for v in values],
+        "median": round(statistics.median(values), 3),
+        "min": round(min(values), 3),
+        "max": round(max(values), 3),
+    }
 
 
 def main():
-    host_bytes = 256 << 20
-    dev_bytes = 64 << 20
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--payload-mb", type=int, default=128)
+    parser.add_argument("--out-json", type=str, default="")
+    args = parser.parse_args()
+
+    total = args.payload_mb << 20
+    host_bytes = max(256 << 20, total)
+    dev_bytes = max(256 << 20, total)
     ctx = mp.get_context("spawn")
     q_out, q_in = ctx.Queue(), ctx.Queue()
     p = ctx.Process(target=_receiver, args=(q_out, q_in, host_bytes, dev_bytes))
     p.start()
+    try:
+        _run_bench(args, total, host_bytes, p, q_out, q_in)
+    finally:
+        if p.is_alive():
+            try:
+                q_in.put("stop")
+                p.join(timeout=5)
+            except Exception:
+                pass
+        if p.is_alive():
+            p.terminate()
+            p.join(timeout=5)
+
+
+def _run_bench(args, total, host_bytes, p, q_out, q_in):
     sid, host_base, dev_base = q_out.get()
 
     import sglang.srt.distributed.device_communicators.host_staged_transfer_engine as hse
@@ -86,68 +157,126 @@ def main():
             want[d : d + n] = src_cpu[s : s + n]
         ok = torch.equal(got, want)
         print(
-            f"[correctness] {label:38s}: {len(blocks):6d} blocks, "
+            f"[correctness] {label:42s}: {len(blocks):6d} blocks, "
             f"{sum(n for *_, n in blocks) >> 20:3d} MiB -> "
             f"{'BYTE-EXACT' if ok else 'MISMATCH'}"
         )
         assert ok, f"MISMATCH in {label}"
 
-    # 1. One-hop direct write into peer ShmHostTensorAllocator host pool
-    for bs in (2048, 8192, 131072):
-        total = 32 << 20
-        k = total // bs
+    # 1. Byte-exact correctness across all paths
+    hse._DIRECT = True
+    hse._DIRECT_DMA_MIN_BLOCK = 128 << 10
+    for bs in (2048, 8192, 65536, 131072):
+        ctotal = 32 << 20
+        k = ctotal // bs
         s_perm = torch.randperm(k, generator=g).tolist()
         d_perm = torch.randperm(k, generator=g).tolist()
         blocks = [(s_perm[i] * bs, d_perm[i] * bs, bs) for i in range(k)]
-        verify_blocks(blocks, host_base, True, f"one-hop direct ({bs >> 10} KiB scattered)")
-
-    assert eng.stats["direct_calls"] == 3, eng.stats
+        verify_blocks(
+            blocks, host_base, True, f"one-hop direct ({bs >> 10} KiB scattered)"
+        )
+    assert eng.stats["direct_calls"] == 4, eng.stats
     assert eng.stats["slab_calls"] == 0, eng.stats
 
-    # 2. Slab fallback to peer GPU device buffer (e.g. rebootstrap)
+    hse._DIRECT = False
+    hse._PACK = "auto"
     k = (16 << 20) // 4096
     d_perm = torch.randperm(k, generator=g).tolist()
     dev_blocks = [(i * 4096, d_perm[i] * 4096, 4096) for i in range(k)]
-    verify_blocks(dev_blocks, dev_base, False, "slab fallback -> GPU device (4 KiB)")
+    verify_blocks(
+        dev_blocks, dev_base, False, "2-hop slab + pack=auto -> GPU (4 KiB)"
+    )
     assert eng.stats["slab_calls"] == 1, eng.stats
 
-    # 3. Bandwidth comparison: One-Hop Direct Write vs 2-Hop Slab Path (128 MiB scattered)
-    print("\n--- Bandwidth (128 MiB scattered -> Decode ShmHostPool) ---")
+    # 2. Measure decode-side H2D restore ceiling (contiguous pinned host -> GPU)
+    q_in.put(("bench_h2d_restore", total, 4 << 20, args.trials))
+    h2d_res = q_out.get()
+    h2d_summary = _summarize(h2d_res["contiguous_gbps"])
+    print(
+        f"\n[H2D restore reference] {args.payload_mb} MiB contiguous pinned Host->GPU: "
+        f"median {h2d_summary['median']:.2f} GB/s "
+        f"(range {h2d_summary['min']:.2f}–{h2d_summary['max']:.2f})"
+    )
+
+    # 3. 3-trial multi-path bandwidth comparison (same 128 MiB scattered payload)
+    print(
+        f"\n--- {args.trials}-Trial Bandwidth Comparison ({args.payload_mb} MiB scattered) ---"
+    )
+    results = {
+        "gpu": torch.cuda.get_device_name(0),
+        "payload_mib": args.payload_mb,
+        "trials": args.trials,
+        "h2d_contiguous_restore_gbps": h2d_summary,
+        "blocks": {},
+    }
+
     for bs in (2048, 4096, 65536, 131072, 4 << 20):
-        total = 128 << 20
         k = total // bs
         perm = torch.randperm(k, generator=g).tolist()
         srcs = [src.data_ptr() + i * bs for i in range(k)]
-        dsts = [host_base + perm[i] * bs for i in range(k)]
+        host_dsts = [host_base + perm[i] * bs for i in range(k)]
+        dev_dsts = [dev_base + perm[i] * bs for i in range(k)]
         lens = [bs] * k
 
-        # One-hop direct
-        hse._DIRECT = True
-        assert eng.batch_transfer_sync(sid, srcs, dsts, lens) == 0
-        t0 = time.perf_counter()
-        for _ in range(5):
-            assert eng.batch_transfer_sync(sid, srcs, dsts, lens) == 0
-        dt_direct = (time.perf_counter() - t0) / 5
+        bws = {
+            "slab_unpacked_to_host": [],
+            "slab_unpacked_to_gpu": [],
+            "slab_pack_auto_to_gpu": [],
+            "direct_triton_uva_to_host": [],
+            "direct_dma_to_host": [],
+            "direct_hybrid_128k_to_host": [],
+        }
+        iters = 3 if bs <= 4096 else 5
+        for _ in range(args.trials):
+            # (a) 2-hop slab unpacked -> HostPool
+            hse._DIRECT = False
+            hse._PACK = "0"
+            dt = _time_transfer(eng, sid, srcs, host_dsts, lens, iters=iters)
+            bws["slab_unpacked_to_host"].append(total / dt / 1e9)
 
-        # 2-hop slab path
-        hse._DIRECT = False
-        assert eng.batch_transfer_sync(sid, srcs, dsts, lens) == 0
-        t0 = time.perf_counter()
-        for _ in range(3):
-            assert eng.batch_transfer_sync(sid, srcs, dsts, lens) == 0
-        dt_slab = (time.perf_counter() - t0) / 3
+            # (b) 2-hop slab unpacked -> GPU
+            dt = _time_transfer(eng, sid, srcs, dev_dsts, lens, iters=iters)
+            bws["slab_unpacked_to_gpu"].append(total / dt / 1e9)
 
-        bw_d = total / dt_direct / 1e9
-        bw_s = total / dt_slab / 1e9
+            # (c) 2-hop slab + Triton pack=auto -> GPU
+            hse._PACK = "auto"
+            dt = _time_transfer(eng, sid, srcs, dev_dsts, lens, iters=iters)
+            bws["slab_pack_auto_to_gpu"].append(total / dt / 1e9)
+
+            # (d) One-hop direct: pure Triton UVA (threshold = 1 GiB)
+            hse._DIRECT = True
+            hse._DIRECT_DMA_MIN_BLOCK = 1 << 30
+            dt = _time_transfer(eng, sid, srcs, host_dsts, lens, iters=iters)
+            bws["direct_triton_uva_to_host"].append(total / dt / 1e9)
+
+            # (e) One-hop direct: pure DMA (threshold = 0)
+            hse._DIRECT_DMA_MIN_BLOCK = 0
+            dt = _time_transfer(eng, sid, srcs, host_dsts, lens, iters=iters)
+            bws["direct_dma_to_host"].append(total / dt / 1e9)
+
+            # (f) One-hop direct: hybrid (<128 KiB Triton UVA, >=128 KiB DMA)
+            hse._DIRECT_DMA_MIN_BLOCK = 128 << 10
+            dt = _time_transfer(eng, sid, srcs, host_dsts, lens, iters=iters)
+            bws["direct_hybrid_128k_to_host"].append(total / dt / 1e9)
+
+        entry = {name: _summarize(vals) for name, vals in bws.items()}
+        results["blocks"][f"{bs >> 10}KiB"] = entry
         print(
-            f"block {bs >> 10:5d} KiB x {k:5d}: "
-            f"one-hop direct {bw_d:6.2f} GB/s ({dt_direct * 1e3:5.2f} ms) | "
-            f"2-hop slab {bw_s:6.2f} GB/s ({dt_slab * 1e3:6.2f} ms) | "
-            f"{bw_d / bw_s:5.2f}x"
+            f"block {bs >> 10:5d} KiB x {k:5d} | "
+            f"slab-unpacked(->H) {entry['slab_unpacked_to_host']['median']:5.2f} | "
+            f"slab-unpacked(->G) {entry['slab_unpacked_to_gpu']['median']:5.2f} | "
+            f"slab+pack(->G) {entry['slab_pack_auto_to_gpu']['median']:5.2f} | "
+            f"direct-UVA(->H) {entry['direct_triton_uva_to_host']['median']:5.2f} | "
+            f"direct-DMA(->H) {entry['direct_dma_to_host']['median']:5.2f} | "
+            f"direct-hybrid128K(->H) {entry['direct_hybrid_128k_to_host']['median']:5.2f} GB/s"
         )
 
-    q_in.put("stop")
-    p.join()
+    if args.out_json:
+        out_path = Path(args.out_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(results, indent=2) + "\n")
+        print(f"\nSaved raw results to {out_path}")
+
     print("\nALL DIRECT-WRITE CHECKS PASSED")
 
 

@@ -1,0 +1,327 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070",
+  "payload_mib": 128,
+  "trials": 3,
+  "h2d_contiguous_restore_gbps": {
+    "trials": [
+      9.756,
+      11.445,
+      9.748
+    ],
+    "median": 9.756,
+    "min": 9.748,
+    "max": 11.445
+  },
+  "blocks": {
+    "2KiB": {
+      "slab_unpacked_to_host": {
+        "trials": [
+          0.341,
+          0.265,
+          0.333
+        ],
+        "median": 0.333,
+        "min": 0.265,
+        "max": 0.341
+      },
+      "slab_unpacked_to_gpu": {
+        "trials": [
+          0.178,
+          0.208,
+          0.168
+        ],
+        "median": 0.178,
+        "min": 0.168,
+        "max": 0.208
+      },
+      "slab_pack_auto_to_gpu": {
+        "trials": [
+          6.992,
+          3.888,
+          3.561
+        ],
+        "median": 3.888,
+        "min": 3.561,
+        "max": 6.992
+      },
+      "direct_triton_uva_to_host": {
+        "trials": [
+          10.846,
+          11.119,
+          10.92
+        ],
+        "median": 10.92,
+        "min": 10.846,
+        "max": 11.119
+      },
+      "direct_dma_to_host": {
+        "trials": [
+          0.392,
+          0.338,
+          0.433
+        ],
+        "median": 0.392,
+        "min": 0.338,
+        "max": 0.433
+      },
+      "direct_hybrid_128k_to_host": {
+        "trials": [
+          11.011,
+          10.697,
+          10.524
+        ],
+        "median": 10.697,
+        "min": 10.524,
+        "max": 11.011
+      }
+    },
+    "4KiB": {
+      "slab_unpacked_to_host": {
+        "trials": [
+          0.617,
+          0.807,
+          0.694
+        ],
+        "median": 0.694,
+        "min": 0.617,
+        "max": 0.807
+      },
+      "slab_unpacked_to_gpu": {
+        "trials": [
+          0.364,
+          0.393,
+          0.206
+        ],
+        "median": 0.364,
+        "min": 0.206,
+        "max": 0.393
+      },
+      "slab_pack_auto_to_gpu": {
+        "trials": [
+          10.289,
+          11.464,
+          10.916
+        ],
+        "median": 10.916,
+        "min": 10.289,
+        "max": 11.464
+      },
+      "direct_triton_uva_to_host": {
+        "trials": [
+          11.552,
+          12.471,
+          12.041
+        ],
+        "median": 12.041,
+        "min": 11.552,
+        "max": 12.471
+      },
+      "direct_dma_to_host": {
+        "trials": [
+          0.694,
+          0.668,
+          0.644
+        ],
+        "median": 0.668,
+        "min": 0.644,
+        "max": 0.694
+      },
+      "direct_hybrid_128k_to_host": {
+        "trials": [
+          10.686,
+          9.696,
+          10.609
+        ],
+        "median": 10.609,
+        "min": 9.696,
+        "max": 10.686
+      }
+    },
+    "64KiB": {
+      "slab_unpacked_to_host": {
+        "trials": [
+          4.323,
+          4.963,
+          4.234
+        ],
+        "median": 4.323,
+        "min": 4.234,
+        "max": 4.963
+      },
+      "slab_unpacked_to_gpu": {
+        "trials": [
+          1.82,
+          2.702,
+          3.375
+        ],
+        "median": 2.702,
+        "min": 1.82,
+        "max": 3.375
+      },
+      "slab_pack_auto_to_gpu": {
+        "trials": [
+          15.703,
+          15.186,
+          15.481
+        ],
+        "median": 15.481,
+        "min": 15.186,
+        "max": 15.703
+      },
+      "direct_triton_uva_to_host": {
+        "trials": [
+          18.214,
+          18.184,
+          18.072
+        ],
+        "median": 18.184,
+        "min": 18.072,
+        "max": 18.214
+      },
+      "direct_dma_to_host": {
+        "trials": [
+          4.989,
+          12.556,
+          7.119
+        ],
+        "median": 7.119,
+        "min": 4.989,
+        "max": 12.556
+      },
+      "direct_hybrid_128k_to_host": {
+        "trials": [
+          18.095,
+          17.986,
+          17.825
+        ],
+        "median": 17.986,
+        "min": 17.825,
+        "max": 18.095
+      }
+    },
+    "128KiB": {
+      "slab_unpacked_to_host": {
+        "trials": [
+          6.646,
+          4.92,
+          5.575
+        ],
+        "median": 5.575,
+        "min": 4.92,
+        "max": 6.646
+      },
+      "slab_unpacked_to_gpu": {
+        "trials": [
+          4.731,
+          7.055,
+          5.34
+        ],
+        "median": 5.34,
+        "min": 4.731,
+        "max": 7.055
+      },
+      "slab_pack_auto_to_gpu": {
+        "trials": [
+          12.572,
+          16.176,
+          16.09
+        ],
+        "median": 16.09,
+        "min": 12.572,
+        "max": 16.176
+      },
+      "direct_triton_uva_to_host": {
+        "trials": [
+          18.469,
+          18.078,
+          18.354
+        ],
+        "median": 18.354,
+        "min": 18.078,
+        "max": 18.469
+      },
+      "direct_dma_to_host": {
+        "trials": [
+          20.133,
+          11.427,
+          12.822
+        ],
+        "median": 12.822,
+        "min": 11.427,
+        "max": 20.133
+      },
+      "direct_hybrid_128k_to_host": {
+        "trials": [
+          13.324,
+          19.748,
+          15.408
+        ],
+        "median": 15.408,
+        "min": 13.324,
+        "max": 19.748
+      }
+    },
+    "4096KiB": {
+      "slab_unpacked_to_host": {
+        "trials": [
+          10.319,
+          10.487,
+          10.044
+        ],
+        "median": 10.319,
+        "min": 10.044,
+        "max": 10.487
+      },
+      "slab_unpacked_to_gpu": {
+        "trials": [
+          17.729,
+          17.577,
+          17.379
+        ],
+        "median": 17.577,
+        "min": 17.379,
+        "max": 17.729
+      },
+      "slab_pack_auto_to_gpu": {
+        "trials": [
+          17.48,
+          17.486,
+          17.788
+        ],
+        "median": 17.486,
+        "min": 17.48,
+        "max": 17.788
+      },
+      "direct_triton_uva_to_host": {
+        "trials": [
+          16.748,
+          21.893,
+          21.616
+        ],
+        "median": 21.616,
+        "min": 16.748,
+        "max": 21.893
+      },
+      "direct_dma_to_host": {
+        "trials": [
+          34.331,
+          34.531,
+          34.27
+        ],
+        "median": 34.331,
+        "min": 34.27,
+        "max": 34.531
+      },
+      "direct_hybrid_128k_to_host": {
+        "trials": [
+          34.559,
+          34.892,
+          34.808
+        ],
+        "median": 34.808,
+        "min": 34.559,
+        "max": 34.892
+      }
+    }
+  }
+}
